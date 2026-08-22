@@ -7,7 +7,7 @@ use crate::parser::{
 };
 use crate::runner::{
     build_http_runtime, run_test, worse_status, HttpRuntime, RuntimePaths, StepRunResult,
-    TestRunResult, STATUS_ERROR, STATUS_FAILED, STATUS_PENDING,
+    TestRunResult, STATUS_ERROR, STATUS_FAILED, STATUS_PENDING, STATUS_SKIPPED,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -81,6 +81,11 @@ pub struct SummaryTotals {
     pub pending: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<usize>,
+    /// Steps that never ran because something before them did not pass. This
+    /// counts *steps*, not tests — every other field here counts tests — so it
+    /// is named for what it counts and changes nothing about `passed`/`failed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_steps: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,7 +131,10 @@ fn hook_blocked(status: &str) -> bool {
 /// assertion failure.
 fn allure_status(status: &str) -> &str {
     match status {
-        STATUS_PENDING => "skipped",
+        // Allure has one word for "did not run" and SPEQ has two: `pending`
+        // (not written yet) and `skipped` (something before it went wrong).
+        // Both land on `skipped`; the step's message keeps them apart.
+        STATUS_PENDING | STATUS_SKIPPED => "skipped",
         STATUS_ERROR => "broken",
         other => other,
     }
@@ -304,6 +312,10 @@ async fn run_hook_steps(
         return None;
     }
 
+    // A teardown hook is cleanup, and gets cleanup's semantics: a step that
+    // fails does not stop the ones after it. A setup hook is a precondition and
+    // stops at its first failure, like any other group.
+    let is_teardown = hook_scope == "teardown";
     let hook_spec = TestSpec {
         id: format!("__hook.{}.{}", suite_key, hook_name),
         title: format!("{} hook ({})", hook_name, suite_key),
@@ -311,8 +323,8 @@ async fn run_hook_steps(
         variables: BTreeMap::new(),
         imports: imports.to_vec(),
         setup: Vec::new(),
-        steps: steps.to_vec(),
-        cleanup: Vec::new(),
+        steps: if is_teardown { Vec::new() } else { steps.to_vec() },
+        cleanup: if is_teardown { steps.to_vec() } else { Vec::new() },
         status: None,
     };
     let result = run_test(
@@ -684,6 +696,22 @@ fn collect_pending_items(results: &[TestRunResult]) -> Vec<String> {
     items
 }
 
+/// Steps that never ran because something before them did not pass, across the
+/// test body, its setup and its teardown. Every skipped step stands behind a
+/// step that did not pass, so a run reporting one is never a green run — this
+/// counter says how much of the report is silence rather than evidence.
+fn count_skipped_steps(results: &[TestRunResult]) -> usize {
+    results
+        .iter()
+        .map(|r| {
+            [&r.steps, &r.setup_steps, &r.teardown_steps]
+                .iter()
+                .map(|group| group.iter().filter(|s| s.status == STATUS_SKIPPED).count())
+                .sum::<usize>()
+        })
+        .sum()
+}
+
 fn collect_executed_endpoints(results: &[TestRunResult]) -> HashSet<(String, String)> {
     let mut set = HashSet::new();
     for r in results {
@@ -991,6 +1019,7 @@ pub async fn command_run(options: RunOptions) -> Result<i32, String> {
     let pending = results.iter().filter(|x| x.status == "pending").count();
     let failed = results.iter().filter(|x| x.status == "failed").count();
     let error_count = results.iter().filter(|x| x.status == "error").count();
+    let skipped_steps = count_skipped_steps(&results);
     let duration_ms = run_started.elapsed().as_millis();
     let status = if failed == 0 && error_count == 0 { "passed" } else { "failed" };
 
@@ -1072,6 +1101,7 @@ pub async fn command_run(options: RunOptions) -> Result<i32, String> {
             total: results.len(),
             pending: if pending > 0 { Some(pending) } else { None },
             error: if error_count > 0 { Some(error_count) } else { None },
+            skipped_steps: if skipped_steps > 0 { Some(skipped_steps) } else { None },
         },
         tests: summary_tests,
         coverage: coverage_report.clone(),
@@ -1138,6 +1168,7 @@ pub async fn command_run(options: RunOptions) -> Result<i32, String> {
             "pending": pending,
             "failed": failed,
             "error": error_count,
+            "skippedSteps": skipped_steps,
             "total": results.len()
           },
           "reports": {

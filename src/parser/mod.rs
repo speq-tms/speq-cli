@@ -80,6 +80,11 @@ pub struct Step {
     /// environment `http.timeoutMs` for this step only.
     #[serde(default, rename = "timeoutMs")]
     pub timeout_ms: Option<u64>,
+    /// Keep the group running past this step's failure. The step is still
+    /// recorded as failed and the test still fails -- this only says that the
+    /// steps after it are still worth running.
+    #[serde(default, rename = "continueOnError")]
+    pub continue_on_error: bool,
     #[serde(default)]
     pub status: Option<String>,
 }
