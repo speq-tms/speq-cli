@@ -34,6 +34,7 @@ fn minimal_summary() -> SummaryReport {
         started_at_ms: 1,
         duration_ms: 5,
         totals: SummaryTotals {
+            skipped_steps: None,
             passed: 1,
             failed: 0,
             total: 1,
@@ -66,6 +67,7 @@ fn fully_populated_summary_matches_results_v1_schema() {
         started_at_ms: 1_760_000_000_000,
         duration_ms: 4_210,
         totals: SummaryTotals {
+            skipped_steps: None,
             passed: 12,
             failed: 1,
             total: 17,

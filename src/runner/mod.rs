@@ -29,6 +29,10 @@ pub const STATUS_PASSED: &str = "passed";
 pub const STATUS_FAILED: &str = "failed";
 pub const STATUS_ERROR: &str = "error";
 pub const STATUS_PENDING: &str = "pending";
+/// A step that was ready to run and never did, because something before it did
+/// not pass. Distinct from `pending`, which says the spec is not written yet.
+/// A skipped step is not a finding: it is the absence of one.
+pub const STATUS_SKIPPED: &str = "skipped";
 
 /// Rolls two outcomes up into the one a test reports.
 ///
@@ -1695,7 +1699,9 @@ pub async fn run_test(
     let mut step_results = Vec::new();
     let mut errors = Vec::new();
 
-    run_step_group(
+    // Setup states the preconditions. If one of them did not hold, the body is
+    // not a test of anything — it is reported skipped rather than run.
+    let setup_outcome = run_step_group(
         http,
         &mut vars,
         base_url,
@@ -1708,23 +1714,34 @@ pub async fn run_test(
         &mut step_results,
         &mut errors,
         retry_config,
+        OnFailure::Abort,
     )
     .await;
-    run_step_group(
-        http,
-        &mut vars,
-        base_url,
-        env_headers,
-        &test.steps,
-        test_file,
-        &test.imports,
-        runtime_paths,
-        &mut cache,
-        &mut step_results,
-        &mut errors,
-        retry_config,
-    )
-    .await;
+
+    if setup_outcome == GroupOutcome::Completed {
+        run_step_group(
+            http,
+            &mut vars,
+            base_url,
+            env_headers,
+            &test.steps,
+            test_file,
+            &test.imports,
+            runtime_paths,
+            &mut cache,
+            &mut step_results,
+            &mut errors,
+            retry_config,
+            OnFailure::Abort,
+        )
+        .await;
+    } else {
+        push_unrun_group(&test.steps, &mut step_results, "setup failed");
+    }
+
+    // Cleanup always runs, whatever happened above — that is the whole point of
+    // it — and a cleanup step that fails does not stop the ones after it, so
+    // nothing is left behind on the service.
     run_step_group(
         http,
         &mut vars,
@@ -1738,6 +1755,7 @@ pub async fn run_test(
         &mut step_results,
         &mut errors,
         retry_config,
+        OnFailure::Continue,
     )
     .await;
 
@@ -1777,17 +1795,18 @@ fn test_status_from_steps(step_results: &[StepRunResult], errors: &[String]) -> 
     }
 }
 
-/// True when the step reads a binding that a skipped step would have produced —
-/// a step `id` (`{{ <id>.response.… }}`) or a `use` step's `as` key
-/// (`{{ <as>.<field> }}`). Those are the only two names that ever bind a step
-/// result, so those are the only two the cascade can follow.
-fn step_references_pending(step: &Step, pending_bindings: &std::collections::HashSet<String>) -> bool {
-    if pending_bindings.is_empty() {
+/// True when the step reads one of the given bindings — a step `id`
+/// (`{{ <id>.response.… }}`) or a `use` step's `as` key (`{{ <as>.<field> }}`).
+/// Those are the only two names that ever bind a step result, so those are the
+/// only two a cascade can follow. Used for both cascades: steps behind a
+/// `pending` one, and steps behind a failure the author chose to tolerate.
+fn step_references(step: &Step, bindings: &std::collections::HashSet<String>) -> bool {
+    if bindings.is_empty() {
         return false;
     }
     let check_str = |s: &str| -> bool {
         template_keys(s).iter().any(|key| {
-            pending_bindings
+            bindings
                 .iter()
                 .any(|binding| key == binding || key.starts_with(&format!("{}.", binding)))
         })
@@ -1808,6 +1827,78 @@ fn step_references_pending(step: &Step, pending_bindings: &std::collections::Has
     false
 }
 
+/// What a group does when one of its steps does not pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnFailure {
+    /// `setup` and `steps`: the first failure ends the group. Everything after
+    /// it is reported `skipped` — once a precondition did not hold, the steps
+    /// that follow are not evidence about the service, they are noise.
+    Abort,
+    /// `cleanup` and teardown hooks: teardown is best effort. A step that fails
+    /// still fails the test, but the rest of the group runs anyway so nothing
+    /// is left behind on the service.
+    Continue,
+}
+
+/// Whether a group ran to its end or stopped at a failure. `Aborted` is
+/// returned even when the failing step was the last one — the caller uses it to
+/// decide whether the *next* group is still meaningful.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupOutcome {
+    Completed,
+    Aborted,
+}
+
+/// A step that never ran, and why.
+///
+/// `skipped` is not `pending`. `pending` means "nobody has written this yet"
+/// and is an ATDD statement about the spec; `skipped` means "this was ready to
+/// run and something before it went wrong". Keeping them apart is what makes a
+/// report readable after a single real failure.
+fn skipped_step(name: &str, reason: &str) -> StepRunResult {
+    StepRunResult {
+        name: name.to_string(),
+        status: STATUS_SKIPPED.to_string(),
+        message: format!("skipped: {reason}"),
+        response_status: None,
+        duration_ms: 0,
+        request: None,
+        response: None,
+        assertions: Vec::new(),
+        attempts_used: None,
+        wait_duration_ms: None,
+    }
+}
+
+/// Report a group that never started. A step the author already marked
+/// `pending` keeps that status: the ATDD signal is about the spec and survives
+/// whatever happened at runtime.
+fn push_unrun_group(steps: &[Step], step_results: &mut Vec<StepRunResult>, reason: &str) {
+    for step in steps {
+        if step.status.as_deref() == Some("pending") {
+            step_results.push(pending_step(&step.name));
+        } else {
+            step_results.push(skipped_step(&step.name, reason));
+        }
+    }
+}
+
+fn pending_step(name: &str) -> StepRunResult {
+    StepRunResult {
+        name: name.to_string(),
+        status: STATUS_PENDING.to_string(),
+        message: "[ATDD: pending]".to_string(),
+        response_status: None,
+        duration_ms: 0,
+        request: None,
+        response: None,
+        assertions: Vec::new(),
+        attempts_used: None,
+        wait_duration_ms: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_step_group(
     http: &HttpRuntime,
     vars: &mut BTreeMap<String, Value>,
@@ -1821,38 +1912,151 @@ async fn run_step_group(
     step_results: &mut Vec<StepRunResult>,
     errors: &mut Vec<String>,
     retry_config: Option<&RetryConfig>,
-) {
+    on_failure: OnFailure,
+) -> GroupOutcome {
     let mut pending_bindings: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for step in steps {
+    // Bindings a step would have published had it passed. Only reachable under
+    // `continueOnError` (otherwise the group is already over): a later step
+    // reading one of these is skipped rather than sent with an unresolved
+    // placeholder, so one failure still produces one finding.
+    let mut unbound_after_failure: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut outcome = GroupOutcome::Completed;
+
+    for (index, step) in steps.iter().enumerate() {
         // ATDD: skip steps marked as pending or that depend on a pending step's output.
         let is_pending = step.status.as_deref() == Some("pending")
-            || step_references_pending(step, &pending_bindings);
+            || step_references(step, &pending_bindings);
         if is_pending {
             for binding in [step.id.as_ref(), step.r#as.as_ref()].into_iter().flatten() {
                 pending_bindings.insert(binding.clone());
             }
-            step_results.push(StepRunResult {
-                name: step.name.clone(),
-                status: "pending".to_string(),
-                message: "[ATDD: pending]".to_string(),
-                response_status: None,
-                duration_ms: 0,
-                request: None,
-                response: None,
-                assertions: Vec::new(),
-                attempts_used: None,
-                wait_duration_ms: None,
-            });
+            step_results.push(pending_step(&step.name));
             continue;
         }
-        if step.step_type == "use" {
-            let action = step.action.as_deref().map(str::trim).unwrap_or_default();
-            if !action.is_empty() {
-                match resolve_action_steps(step, imports, runtime_paths, &mut cache.module_cache) {
-                    Ok(resolved_action) => {
-                        let action_vars = match build_action_vars(vars, step, &resolved_action.required_properties) {
-                            Ok(v) => v,
-                            Err(msg) => {
+
+        // A step whose input a tolerated failure never produced.
+        if step_references(step, &unbound_after_failure) {
+            for binding in [step.id.as_ref(), step.r#as.as_ref()].into_iter().flatten() {
+                unbound_after_failure.insert(binding.clone());
+            }
+            step_results.push(skipped_step(
+                &step.name,
+                "an earlier step it depends on did not pass",
+            ));
+            continue;
+        }
+
+        let results_before = step_results.len();
+        run_single_step(
+            http,
+            vars,
+            base_url,
+            env_headers,
+            step,
+            test_file,
+            imports,
+            runtime_paths,
+            cache,
+            step_results,
+            errors,
+            retry_config,
+        )
+        .await;
+
+        let step_did_not_pass = step_results[results_before..]
+            .iter()
+            .any(|r| r.status == STATUS_FAILED || r.status == STATUS_ERROR);
+        if !step_did_not_pass {
+            continue;
+        }
+
+        if step.continue_on_error {
+            // The failure is tolerated, not erased: the step is still failed
+            // and the test still fails. What it loses is its output.
+            for binding in [step.id.as_ref(), step.r#as.as_ref()].into_iter().flatten() {
+                unbound_after_failure.insert(binding.clone());
+            }
+            continue;
+        }
+
+        if on_failure == OnFailure::Abort {
+            outcome = GroupOutcome::Aborted;
+            push_unrun_group(
+                &steps[index + 1..],
+                step_results,
+                &format!("an earlier step failed ('{}')", step.name),
+            );
+            break;
+        }
+
+        // OnFailure::Continue — teardown keeps going, but the loss of this
+        // step's output still cascades.
+        for binding in [step.id.as_ref(), step.r#as.as_ref()].into_iter().flatten() {
+            unbound_after_failure.insert(binding.clone());
+        }
+    }
+
+    outcome
+}
+
+/// One step of a group, in whichever of its three shapes: a module action, a
+/// reusable step file, or a plain API call. Pushes one result per request it
+/// actually made.
+#[allow(clippy::too_many_arguments)]
+async fn run_single_step(
+    http: &HttpRuntime,
+    vars: &mut BTreeMap<String, Value>,
+    base_url: &str,
+    env_headers: &BTreeMap<String, String>,
+    step: &Step,
+    test_file: &Path,
+    imports: &[ImportSpec],
+    runtime_paths: &RuntimePaths,
+    cache: &mut RuntimeCaches,
+    step_results: &mut Vec<StepRunResult>,
+    errors: &mut Vec<String>,
+    retry_config: Option<&RetryConfig>,
+) {
+    if step.step_type == "use" {
+        let action = step.action.as_deref().map(str::trim).unwrap_or_default();
+        if !action.is_empty() {
+            match resolve_action_steps(step, imports, runtime_paths, &mut cache.module_cache) {
+                Ok(resolved_action) => {
+                    let action_vars = match build_action_vars(vars, step, &resolved_action.required_properties) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            errors.push(msg.clone());
+                            step_results.push(StepRunResult {
+                                name: step.name.clone(),
+                                status: STATUS_ERROR.to_string(),
+                                message: msg,
+                                response_status: None,
+                                duration_ms: 0,
+                                request: None,
+                                response: None,
+                                assertions: Vec::new(),
+                                attempts_used: None,
+                                wait_duration_ms: None,
+                            });
+                            return;
+                        }
+                    };
+
+                    let action_steps = resolved_action.steps;
+                    let action_returns = resolved_action.returns;
+                    let step_as = step.r#as.clone();
+
+                    // Check for conflicts before executing any steps.
+                    if action_returns.is_some() {
+                        if let Some(as_key) = &step_as {
+                            let prefix = format!("{}.", as_key);
+                            let conflict = vars.contains_key(as_key.as_str())
+                                || vars.keys().any(|k| k.starts_with(&prefix));
+                            if conflict {
+                                let msg = format!(
+                                    "module_output_conflict: '{}' is already bound in context (step '{}')",
+                                    as_key, step.name
+                                );
                                 errors.push(msg.clone());
                                 step_results.push(StepRunResult {
                                     name: step.name.clone(),
@@ -1866,162 +2070,98 @@ async fn run_step_group(
                                     attempts_used: None,
                                     wait_duration_ms: None,
                                 });
-                                continue;
-                            }
-                        };
-
-                        let action_steps = resolved_action.steps;
-                        let action_returns = resolved_action.returns;
-                        let step_as = step.r#as.clone();
-
-                        // Check for conflicts before executing any steps.
-                        if action_returns.is_some() {
-                            if let Some(as_key) = &step_as {
-                                let prefix = format!("{}.", as_key);
-                                let conflict = vars.contains_key(as_key.as_str())
-                                    || vars.keys().any(|k| k.starts_with(&prefix));
-                                if conflict {
-                                    let msg = format!(
-                                        "module_output_conflict: '{}' is already bound in context (step '{}')",
-                                        as_key, step.name
-                                    );
-                                    errors.push(msg.clone());
-                                    step_results.push(StepRunResult {
-                                        name: step.name.clone(),
-                                        status: STATUS_ERROR.to_string(),
-                                        message: msg,
-                                        response_status: None,
-                                        duration_ms: 0,
-                                        request: None,
-                                        response: None,
-                                        assertions: Vec::new(),
-                                        attempts_used: None,
-                                        wait_duration_ms: None,
-                                    });
-                                    continue;
-                                }
+                                return;
                             }
                         }
+                    }
 
-                        let mut id_responses: HashMap<String, String> = HashMap::new();
-                        let mut action_had_failure = false;
+                    let mut id_responses: HashMap<String, String> = HashMap::new();
+                    let mut action_had_failure = false;
 
-                        for action_step in &action_steps {
-                            if action_step.step_type == "use" {
-                                let msg = format!(
-                                    "nested 'use' in module action is not supported yet (step '{}')",
-                                    action_step.name
-                                );
-                                errors.push(msg.clone());
-                                step_results.push(StepRunResult {
-                                    name: action_step.name.clone(),
-                                    status: STATUS_ERROR.to_string(),
-                                    message: msg,
-                                    response_status: None,
-                                    duration_ms: 0,
-                                    request: None,
-                                    response: None,
-                                    assertions: Vec::new(),
-                                    attempts_used: None,
-                                    wait_duration_ms: None,
-                                });
-                                action_had_failure = true;
-                                continue;
-                            }
-                            let result =
-                                execute_api_step(http, &action_vars, base_url, env_headers, action_step, runtime_paths, cache, retry_config)
-                                    .await;
-                            if let (Some(step_id), Some(resp)) = (&action_step.id, &result.response) {
-                                id_responses.insert(step_id.clone(), resp.body.clone());
-                            }
-                            if result.status == STATUS_FAILED || result.status == STATUS_ERROR {
-                                errors.push(result.message.clone());
-                                action_had_failure = true;
-                            }
-                            step_results.push(result);
+                    // A module action is one unit of work. When a step
+                    // inside it does not pass, the rest of the action is
+                    // reported skipped for the same reason a group aborts:
+                    // what follows a broken precondition is not evidence.
+                    for (action_index, action_step) in action_steps.iter().enumerate() {
+                        if action_step.step_type == "use" {
+                            let msg = format!(
+                                "nested 'use' in module action is not supported yet (step '{}')",
+                                action_step.name
+                            );
+                            errors.push(msg.clone());
+                            step_results.push(StepRunResult {
+                                name: action_step.name.clone(),
+                                status: STATUS_ERROR.to_string(),
+                                message: msg,
+                                response_status: None,
+                                duration_ms: 0,
+                                request: None,
+                                response: None,
+                                assertions: Vec::new(),
+                                attempts_used: None,
+                                wait_duration_ms: None,
+                            });
+                            action_had_failure = true;
+                            push_unrun_group(
+                                &action_steps[action_index + 1..],
+                                step_results,
+                                "an earlier step of this action failed",
+                            );
+                            break;
                         }
+                        let result =
+                            execute_api_step(http, &action_vars, base_url, env_headers, action_step, runtime_paths, cache, retry_config)
+                                .await;
+                        if let (Some(step_id), Some(resp)) = (&action_step.id, &result.response) {
+                            id_responses.insert(step_id.clone(), resp.body.clone());
+                        }
+                        let did_not_pass =
+                            result.status == STATUS_FAILED || result.status == STATUS_ERROR;
+                        if did_not_pass {
+                            errors.push(result.message.clone());
+                            action_had_failure = true;
+                        }
+                        step_results.push(result);
+                        if did_not_pass {
+                            push_unrun_group(
+                                &action_steps[action_index + 1..],
+                                step_results,
+                                "an earlier step of this action failed",
+                            );
+                            break;
+                        }
+                    }
 
-                        // Resolve and bind returns only when all steps passed.
-                        if !action_had_failure {
-                            if let (Some(returns_map), Some(as_key)) = (&action_returns, &step_as) {
-                                for (field_name, expr) in returns_map {
-                                    match resolve_returns_expression(expr, &id_responses) {
-                                        Ok(value) => {
-                                            vars.insert(format!("{}.{}", as_key, field_name), value);
-                                        }
-                                        Err(msg) => {
-                                            errors.push(msg.clone());
-                                            step_results.push(StepRunResult {
-                                                name: step.name.clone(),
-                                                status: STATUS_ERROR.to_string(),
-                                                message: msg,
-                                                response_status: None,
-                                                duration_ms: 0,
-                                                request: None,
-                                                response: None,
-                                                assertions: Vec::new(),
-                                                attempts_used: None,
-                                                wait_duration_ms: None,
-                                            });
-                                            break;
-                                        }
+                    // Resolve and bind returns only when all steps passed.
+                    if !action_had_failure {
+                        if let (Some(returns_map), Some(as_key)) = (&action_returns, &step_as) {
+                            for (field_name, expr) in returns_map {
+                                match resolve_returns_expression(expr, &id_responses) {
+                                    Ok(value) => {
+                                        vars.insert(format!("{}.{}", as_key, field_name), value);
+                                    }
+                                    Err(msg) => {
+                                        errors.push(msg.clone());
+                                        step_results.push(StepRunResult {
+                                            name: step.name.clone(),
+                                            status: STATUS_ERROR.to_string(),
+                                            message: msg,
+                                            response_status: None,
+                                            duration_ms: 0,
+                                            request: None,
+                                            response: None,
+                                            assertions: Vec::new(),
+                                            attempts_used: None,
+                                            wait_duration_ms: None,
+                                        });
+                                        break;
                                     }
                                 }
                             }
                         }
                     }
-                    Err(msg) => {
-                        errors.push(msg.clone());
-                        step_results.push(StepRunResult {
-                            name: step.name.clone(),
-                            status: STATUS_ERROR.to_string(),
-                            message: msg,
-                            response_status: None,
-                            duration_ms: 0,
-                            request: None,
-                            response: None,
-                            assertions: Vec::new(),
-                            attempts_used: None,
-                            wait_duration_ms: None,
-                        });
-                    }
                 }
-                continue;
-            }
-
-            let ref_file = step.r#ref.clone().unwrap_or_default();
-            let use_path = test_file.parent().unwrap_or_else(|| Path::new(".")).join(ref_file);
-            match fs::read_to_string(&use_path) {
-                Ok(content) => match parse_reusable_steps(&content, &use_path.to_string_lossy()) {
-                    Ok(reusable_steps) => {
-                        for reusable in reusable_steps {
-                            let result =
-                                execute_api_step(http, vars, base_url, env_headers, &reusable, runtime_paths, cache, retry_config).await;
-                            if result.status == STATUS_FAILED || result.status == STATUS_ERROR {
-                                errors.push(result.message.clone());
-                            }
-                            bind_result_if_identified(vars, &reusable, &result);
-                            step_results.push(result);
-                        }
-                    }
-                    Err(e) => {
-                        errors.push(e.clone());
-                        step_results.push(StepRunResult {
-                            name: step.name.clone(),
-                            status: STATUS_ERROR.to_string(),
-                            message: e,
-                            response_status: None,
-                            duration_ms: 0,
-                            request: None,
-                            response: None,
-                            assertions: Vec::new(),
-                            attempts_used: None,
-                            wait_duration_ms: None,
-                        });
-                    }
-                },
-                Err(e) => {
-                    let msg = format!("failed to read reusable file {}: {}", use_path.display(), e);
+                Err(msg) => {
                     errors.push(msg.clone());
                     step_results.push(StepRunResult {
                         name: step.name.clone(),
@@ -2037,16 +2177,77 @@ async fn run_step_group(
                     });
                 }
             }
-        } else {
-            let result = execute_api_step(http, vars, base_url, env_headers, step, runtime_paths, cache, retry_config).await;
-            if result.status == STATUS_FAILED || result.status == STATUS_ERROR {
-                errors.push(result.message.clone());
-            }
-            bind_result_if_identified(vars, step, &result);
-            step_results.push(result);
+            return;
         }
+
+        let ref_file = step.r#ref.clone().unwrap_or_default();
+        let use_path = test_file.parent().unwrap_or_else(|| Path::new(".")).join(ref_file);
+        match fs::read_to_string(&use_path) {
+            Ok(content) => match parse_reusable_steps(&content, &use_path.to_string_lossy()) {
+                Ok(reusable_steps) => {
+                    for (reusable_index, reusable) in reusable_steps.iter().enumerate() {
+                        let result =
+                            execute_api_step(http, vars, base_url, env_headers, reusable, runtime_paths, cache, retry_config).await;
+                        let did_not_pass =
+                            result.status == STATUS_FAILED || result.status == STATUS_ERROR;
+                        if did_not_pass {
+                            errors.push(result.message.clone());
+                        }
+                        bind_result_if_identified(vars, reusable, &result);
+                        step_results.push(result);
+                        if did_not_pass {
+                            push_unrun_group(
+                                &reusable_steps[reusable_index + 1..],
+                                step_results,
+                                "an earlier step of this reusable file failed",
+                            );
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    errors.push(e.clone());
+                    step_results.push(StepRunResult {
+                        name: step.name.clone(),
+                        status: STATUS_ERROR.to_string(),
+                        message: e,
+                        response_status: None,
+                        duration_ms: 0,
+                        request: None,
+                        response: None,
+                        assertions: Vec::new(),
+                        attempts_used: None,
+                        wait_duration_ms: None,
+                    });
+                }
+            },
+            Err(e) => {
+                let msg = format!("failed to read reusable file {}: {}", use_path.display(), e);
+                errors.push(msg.clone());
+                step_results.push(StepRunResult {
+                    name: step.name.clone(),
+                    status: STATUS_ERROR.to_string(),
+                    message: msg,
+                    response_status: None,
+                    duration_ms: 0,
+                    request: None,
+                    response: None,
+                    assertions: Vec::new(),
+                    attempts_used: None,
+                    wait_duration_ms: None,
+                });
+            }
+        }
+    } else {
+        let result = execute_api_step(http, vars, base_url, env_headers, step, runtime_paths, cache, retry_config).await;
+        if result.status == STATUS_FAILED || result.status == STATUS_ERROR {
+            errors.push(result.message.clone());
+        }
+        bind_result_if_identified(vars, step, &result);
+        step_results.push(result);
     }
 }
+
 
 /// Publish a passing step's response under its `id`. A step that failed or
 /// errored binds nothing, so a later step reading it says so loudly instead of
@@ -2097,6 +2298,7 @@ mod tests {
             assertions: Vec::new(),
             condition: None,
             timeout_ms: None,
+            continue_on_error: false,
             status: None,
         }
     }
@@ -2181,17 +2383,17 @@ mod tests {
         pending.insert("login".to_string());
 
         let by_id = api_step("cleanup", "DELETE", "/posts/{{updated_post.response.body.id}}");
-        assert!(step_references_pending(&by_id, &pending));
+        assert!(step_references(&by_id, &pending));
 
         let by_as = api_step("call", "GET", "/me?token={{ login.token }}");
-        assert!(step_references_pending(&by_as, &pending));
+        assert!(step_references(&by_as, &pending));
 
         // The step *name* is not a binding, so it must not trigger the cascade.
         let by_name = api_step("cleanup", "DELETE", "/posts/{{steps.PUT /posts/1.response.body.id}}");
-        assert!(!step_references_pending(&by_name, &pending));
+        assert!(!step_references(&by_name, &pending));
 
         let unrelated = api_step("other", "GET", "/posts/{{created.response.body.id}}");
-        assert!(!step_references_pending(&unrelated, &pending));
+        assert!(!step_references(&unrelated, &pending));
     }
 
     #[tokio::test]
@@ -2246,6 +2448,7 @@ mod tests {
             &mut step_results,
             &mut errors,
             None,
+            OnFailure::Abort,
         )
         .await;
 
@@ -2299,6 +2502,7 @@ mod tests {
             &mut step_results,
             &mut errors,
             None,
+            OnFailure::Abort,
         )
         .await;
 
@@ -2359,6 +2563,7 @@ mod tests {
             &mut step_results,
             &mut errors,
             None,
+            OnFailure::Abort,
         )
         .await;
 
@@ -2540,6 +2745,7 @@ actions:
             assertions: Vec::new(),
             condition: None,
             timeout_ms: None,
+            continue_on_error: false,
             status: None,
         };
         let mut cache = HashMap::new();
@@ -2615,6 +2821,7 @@ actions:
             assertions: Vec::new(),
             condition: None,
             timeout_ms: None,
+            continue_on_error: false,
             status: None,
         };
         let mut cache = RuntimeCaches::default();
@@ -2641,6 +2848,7 @@ actions:
             assertions: Vec::new(),
             condition: None,
             timeout_ms: None,
+            continue_on_error: false,
             status: None,
         }
     }
@@ -2808,6 +3016,7 @@ actions:
             assertions: Vec::new(),
             condition: None,
             timeout_ms: None,
+            continue_on_error: false,
             status: None,
         };
         let mut cache = RuntimeCaches::default();
@@ -2860,6 +3069,7 @@ actions:
                 }),
             }),
             timeout_ms: None,
+            continue_on_error: false,
             status: None,
         };
         let mut cache = RuntimeCaches::default();
@@ -2912,6 +3122,7 @@ actions:
                 }),
             }),
             timeout_ms: None,
+            continue_on_error: false,
             status: None,
         };
         let mut cache = RuntimeCaches::default();
@@ -2955,6 +3166,7 @@ actions:
             assertions: Vec::new(),
             condition: None,
             timeout_ms: None,
+            continue_on_error: false,
             status: None,
         };
         let mut cache = RuntimeCaches::default();
@@ -3085,6 +3297,7 @@ actions:
             assertions: Vec::new(),
             condition: None,
             timeout_ms: None,
+            continue_on_error: false,
             status: None,
         };
 
@@ -3105,6 +3318,7 @@ actions:
             &mut step_results,
             &mut errors,
             None,
+            OnFailure::Abort,
         )
         .await;
 
@@ -3183,6 +3397,7 @@ actions:
             assertions: Vec::new(),
             condition: None,
             timeout_ms: None,
+            continue_on_error: false,
             status: None,
         };
 
@@ -3202,6 +3417,7 @@ actions:
             assertions: Vec::new(),
             condition: None,
             timeout_ms: None,
+            continue_on_error: false,
             status: None,
         };
 
@@ -3222,6 +3438,7 @@ actions:
             &mut step_results,
             &mut errors,
             None,
+            OnFailure::Abort,
         )
         .await;
 
@@ -3292,6 +3509,7 @@ actions:
             assertions: Vec::new(),
             condition: None,
             timeout_ms: None,
+            continue_on_error: false,
             status: None,
         };
 
@@ -3312,6 +3530,7 @@ actions:
             &mut step_results,
             &mut errors,
             None,
+            OnFailure::Abort,
         )
         .await;
 
@@ -3372,6 +3591,7 @@ actions:
             assertions: Vec::new(),
             condition: None,
             timeout_ms: None,
+            continue_on_error: false,
             status: None,
         };
 
@@ -3392,6 +3612,7 @@ actions:
             &mut step_results,
             &mut errors,
             None,
+            OnFailure::Abort,
         )
         .await;
 
@@ -3455,6 +3676,7 @@ actions:
             assertions: Vec::new(),
             condition: None,
             timeout_ms: None,
+            continue_on_error: false,
             status: None,
         };
         let mut cache = HashMap::new();
@@ -3480,6 +3702,7 @@ actions:
 
     fn timeout_probe_step(url: String, timeout_ms: Option<u64>) -> crate::parser::Step {
         crate::parser::Step {
+            continue_on_error: false,
             step_type: "api".to_string(),
             id: None,
             name: "probe".to_string(),
@@ -3990,6 +4213,272 @@ actions:
             result.status, STATUS_FAILED,
             "the schema compiled and the document did not match it; message was: {}",
             result.message
+        );
+    }
+    /// Builds a group of three steps against a mock server where the second one
+    /// asks for a status the server will not give, and runs it under `policy`.
+    /// Returns the statuses in order plus the number of requests that actually
+    /// went out.
+    async fn group_with_a_failure_in_the_middle(
+        policy: OnFailure,
+        tolerate: bool,
+    ) -> (Vec<String>, usize) {
+        use httpmock::prelude::*;
+
+        let server = MockServer::start_async().await;
+        let endpoint = server
+            .mock_async(|when, then| {
+                when.method(GET);
+                then.status(200).body("{}");
+            })
+            .await;
+
+        let root = make_tmp_dir("group-abort");
+        let runtime_paths = RuntimePaths {
+            schemas_root: root.join("schemas"),
+            modules_root: root.join("modules"),
+            fixtures_root: root.join("fixtures"),
+        };
+
+        let first = api_step("first", "GET", "/a");
+        let mut middle = api_step("middle", "GET", "/b");
+        middle.assertions = vec![status_assert(418)];
+        middle.continue_on_error = tolerate;
+        let last = api_step("last", "GET", "/c");
+
+        let client = test_http_runtime();
+        let mut vars: BTreeMap<String, Value> = BTreeMap::new();
+        let mut step_results = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        let mut cache = RuntimeCaches::default();
+
+        run_step_group(
+            &client,
+            &mut vars,
+            &server.base_url(),
+            &BTreeMap::new(),
+            &[first, middle, last],
+            std::path::Path::new("/tmp/test.yaml"),
+            &[],
+            &runtime_paths,
+            &mut cache,
+            &mut step_results,
+            &mut errors,
+            None,
+            policy,
+        )
+        .await;
+
+        let statuses = step_results.iter().map(|r| r.status.clone()).collect();
+        (statuses, endpoint.hits_async().await)
+    }
+
+    #[tokio::test]
+    async fn a_failure_ends_its_group_and_the_rest_is_skipped() {
+        let (statuses, hits) = group_with_a_failure_in_the_middle(OnFailure::Abort, false).await;
+        assert_eq!(
+            statuses,
+            vec![STATUS_PASSED, STATUS_FAILED, STATUS_SKIPPED],
+            "the step after a failure is reported, but not as a second finding"
+        );
+        assert_eq!(hits, 2, "the third step must never have reached the network");
+    }
+
+    #[tokio::test]
+    async fn continue_on_error_keeps_the_group_going_and_still_fails_the_step() {
+        let (statuses, hits) = group_with_a_failure_in_the_middle(OnFailure::Abort, true).await;
+        assert_eq!(
+            statuses,
+            vec![STATUS_PASSED, STATUS_FAILED, STATUS_PASSED],
+            "tolerating a failure does not erase it — the step is still failed"
+        );
+        assert_eq!(hits, 3, "the step after a tolerated failure still runs");
+    }
+
+    #[tokio::test]
+    async fn cleanup_keeps_running_past_a_failure_of_its_own() {
+        let (statuses, hits) = group_with_a_failure_in_the_middle(OnFailure::Continue, false).await;
+        assert_eq!(
+            statuses,
+            vec![STATUS_PASSED, STATUS_FAILED, STATUS_PASSED],
+            "teardown is best effort: a failing step must not strand the ones after it"
+        );
+        assert_eq!(hits, 3);
+    }
+
+    #[tokio::test]
+    async fn a_step_reading_a_tolerated_failure_is_skipped_rather_than_sent() {
+        use httpmock::prelude::*;
+
+        let server = MockServer::start_async().await;
+        let create = server
+            .mock_async(|when, then| {
+                when.method(POST);
+                then.status(500).body("{}");
+            })
+            .await;
+        let read = server
+            .mock_async(|when, then| {
+                when.method(GET);
+                then.status(200).body("{}");
+            })
+            .await;
+
+        let root = make_tmp_dir("tolerated-cascade");
+        let runtime_paths = RuntimePaths {
+            schemas_root: root.join("schemas"),
+            modules_root: root.join("modules"),
+            fixtures_root: root.join("fixtures"),
+        };
+
+        let mut created = api_step("create", "POST", "/orders");
+        created.id = Some("order".to_string());
+        created.assertions = vec![status_assert(201)];
+        created.continue_on_error = true;
+
+        let dependent = api_step("read it back", "GET", "/orders/{{order.response.body.id}}");
+
+        let client = test_http_runtime();
+        let mut vars: BTreeMap<String, Value> = BTreeMap::new();
+        let mut step_results = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        let mut cache = RuntimeCaches::default();
+
+        run_step_group(
+            &client,
+            &mut vars,
+            &server.base_url(),
+            &BTreeMap::new(),
+            &[created, dependent],
+            std::path::Path::new("/tmp/test.yaml"),
+            &[],
+            &runtime_paths,
+            &mut cache,
+            &mut step_results,
+            &mut errors,
+            None,
+            OnFailure::Abort,
+        )
+        .await;
+
+        assert_eq!(step_results[0].status, STATUS_FAILED);
+        assert_eq!(
+            step_results[1].status, STATUS_SKIPPED,
+            "its input never existed, so sending it would invent a second finding"
+        );
+        create.assert_hits_async(1).await;
+        read.assert_hits_async(0).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_setup_skips_the_body_and_still_runs_cleanup() {
+        use httpmock::prelude::*;
+
+        let server = MockServer::start_async().await;
+        let precondition = server
+            .mock_async(|when, then| {
+                when.method(POST);
+                then.status(500).body("{}");
+            })
+            .await;
+        let body = server
+            .mock_async(|when, then| {
+                when.method(GET);
+                then.status(200).body("{}");
+            })
+            .await;
+        let teardown = server
+            .mock_async(|when, then| {
+                when.method(DELETE);
+                then.status(200).body("{}");
+            })
+            .await;
+
+        let root = make_tmp_dir("setup-abort");
+        let runtime_paths = RuntimePaths {
+            schemas_root: root.join("schemas"),
+            modules_root: root.join("modules"),
+            fixtures_root: root.join("fixtures"),
+        };
+
+        let mut seed = api_step("seed the fixture", "POST", "/orders");
+        seed.assertions = vec![status_assert(201)];
+
+        let spec = TestSpec {
+            id: "t.setup-abort".to_string(),
+            title: "a test whose precondition did not hold".to_string(),
+            tags: Vec::new(),
+            variables: BTreeMap::new(),
+            imports: Vec::new(),
+            setup: vec![seed],
+            steps: vec![api_step("the actual check", "GET", "/orders")],
+            cleanup: vec![api_step("drop the fixture", "DELETE", "/orders/1")],
+            status: None,
+        };
+
+        let result = run_test(
+            &spec,
+            std::path::Path::new("/tmp/test.yaml"),
+            "suites/t.yaml".to_string(),
+            &server.base_url(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &runtime_paths,
+            None,
+            &test_http_runtime(),
+        )
+        .await;
+
+        assert_eq!(result.status, STATUS_FAILED);
+        let statuses: Vec<&str> = result.steps.iter().map(|s| s.status.as_str()).collect();
+        assert_eq!(
+            statuses,
+            vec![STATUS_FAILED, STATUS_SKIPPED, STATUS_PASSED],
+            "setup failed, the body never ran, cleanup ran anyway"
+        );
+        precondition.assert_hits_async(1).await;
+        body.assert_hits_async(0).await;
+        teardown.assert_hits_async(1).await;
+    }
+
+    #[test]
+    fn a_skipped_step_is_not_a_finding() {
+        let steps = vec![
+            StepRunResult {
+                name: "ok".to_string(),
+                status: STATUS_PASSED.to_string(),
+                message: String::new(),
+                response_status: Some(200),
+                duration_ms: 1,
+                request: None,
+                response: None,
+                assertions: Vec::new(),
+                attempts_used: None,
+                wait_duration_ms: None,
+            },
+            skipped_step("never ran", "an earlier step failed ('ok')"),
+        ];
+        assert_eq!(
+            test_status_from_steps(&steps, &[]),
+            STATUS_PASSED,
+            "a skipped step carries no verdict of its own"
+        );
+    }
+
+    #[test]
+    fn an_unrun_group_keeps_a_pending_step_pending() {
+        let mut written = api_step("written", "GET", "/a");
+        let mut not_written = api_step("not written yet", "GET", "/b");
+        not_written.status = Some("pending".to_string());
+        written.id = Some("x".to_string());
+
+        let mut results = Vec::new();
+        push_unrun_group(&[written, not_written], &mut results, "setup failed");
+
+        assert_eq!(results[0].status, STATUS_SKIPPED);
+        assert_eq!(
+            results[1].status, STATUS_PENDING,
+            "'nobody wrote this' is a statement about the spec and survives the run"
         );
     }
 }
