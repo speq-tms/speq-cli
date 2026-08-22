@@ -5,7 +5,10 @@ use crate::manifest::{read_manifest, HttpConfig, Manifest};
 use crate::parser::{
     parse_and_validate_suite_init, parse_and_validate_test, ImportSpec, Step, SuiteInitSpec, TestSpec,
 };
-use crate::runner::{build_http_runtime, run_test, HttpRuntime, RuntimePaths, StepRunResult, TestRunResult};
+use crate::runner::{
+    build_http_runtime, run_test, worse_status, HttpRuntime, RuntimePaths, StepRunResult,
+    TestRunResult, STATUS_ERROR, STATUS_FAILED, STATUS_PENDING,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -108,6 +111,25 @@ struct HookExecutionResult {
     status: String,
     message: String,
     steps: Vec<StepRunResult>,
+}
+
+/// True when a hook's outcome stops the test it guards. A hook that could not
+/// reach the service (`error`) blocks just as surely as one whose assertion did
+/// not hold (`failed`).
+fn hook_blocked(status: &str) -> bool {
+    status == STATUS_FAILED || status == STATUS_ERROR
+}
+
+/// Allure has its own vocabulary. A test whose expectation was not met is
+/// `failed`; one that could not be judged at all is `broken`. That is the same
+/// line `error` draws, so map it there rather than filing a runtime fault as an
+/// assertion failure.
+fn allure_status(status: &str) -> &str {
+    match status {
+        STATUS_PENDING => "skipped",
+        STATUS_ERROR => "broken",
+        other => other,
+    }
 }
 
 fn now_ms() -> Result<u128, String> {
@@ -473,7 +495,7 @@ fn encode_step_with_attachments(
 
     Ok(json!({
       "name": step.name,
-      "status": step.status,
+      "status": allure_status(&step.status),
       "stage": "finished",
       "statusDetails": { "message": step.message },
       "attachments": attachments
@@ -537,7 +559,7 @@ pub fn write_allure_results(allure_dir: &Path, run_id: &str, results: &[TestRunR
             .collect::<Result<Vec<_>, _>>()?;
 
         let test_uuid = format!("{}-{}", run_id, test_idx);
-        let allure_status = if test.status == "pending" { "skipped" } else { test.status.as_str() };
+        let test_allure_status = allure_status(&test.status);
         let allure_name = if test.status == "pending" {
             format!("[ATDD: pending] {}", test.title)
         } else {
@@ -547,7 +569,7 @@ pub fn write_allure_results(allure_dir: &Path, run_id: &str, results: &[TestRunR
             "uuid": test_uuid,
             "historyId": format!("{}::{}", test.id, test.file),
             "name": allure_name,
-            "status": allure_status,
+            "status": test_allure_status,
             "stage": "finished",
             "statusDetails": if test.status == "pending" {
                 json!({ "message": "[ATDD: pending] Test marked as pending — not yet implemented." })
@@ -598,7 +620,7 @@ pub fn write_allure_from_summary(allure_dir: &Path, run_id: &str, summary: &Summ
             "uuid": format!("{}-{}", run_id, idx + 1),
             "historyId": test.id,
             "name": test.id,
-            "status": test.status,
+            "status": allure_status(&test.status),
             "stage": "finished",
             "statusDetails": {
               "message": test.message.clone().unwrap_or_default()
@@ -775,13 +797,13 @@ pub async fn command_run(options: RunOptions) -> Result<i32, String> {
         }
 
         if let Some(before_all_exec) = before_all_results.get(&suite_ctx.suite_key) {
-            if before_all_exec.status == "failed" {
+            if hook_blocked(&before_all_exec.status) {
                 results.push(TestRunResult {
                     id: parsed.id,
                     title: parsed.title,
                     tags: parsed.tags,
                     file: rel,
-                    status: "failed".to_string(),
+                    status: before_all_exec.status.clone(),
                     duration_ms: 0,
                     errors: vec![format!("setup failure in beforeAll: {}", before_all_exec.message)],
                     steps: Vec::new(),
@@ -817,13 +839,13 @@ pub async fn command_run(options: RunOptions) -> Result<i32, String> {
         effective_imports.extend(parsed.imports.clone());
 
         let mut test_result = if let Some(exec) = before_each_exec.clone() {
-            if exec.status == "failed" {
+            if hook_blocked(&exec.status) {
                 TestRunResult {
                     id: parsed.id,
                     title: parsed.title,
                     tags: parsed.tags,
                     file: rel,
-                    status: "failed".to_string(),
+                    status: exec.status.clone(),
                     duration_ms: 0,
                     errors: vec![format!("setup failure in beforeEach: {}", exec.message)],
                     steps: Vec::new(),
@@ -864,7 +886,7 @@ pub async fn command_run(options: RunOptions) -> Result<i32, String> {
         };
 
         if let Some(exec) = before_each_exec {
-            if exec.status != "failed" {
+            if !hook_blocked(&exec.status) {
                 test_result.setup_steps.extend(exec.steps);
             }
         }
@@ -891,8 +913,9 @@ pub async fn command_run(options: RunOptions) -> Result<i32, String> {
         )
         .await
         {
-            if after_each_exec.status == "failed" {
-                test_result.status = "failed".to_string();
+            if hook_blocked(&after_each_exec.status) {
+                test_result.status =
+                    worse_status(&test_result.status, &after_each_exec.status).to_string();
                 test_result
                     .errors
                     .push(format!("teardown failure in afterEach: {}", after_each_exec.message));
@@ -946,8 +969,9 @@ pub async fn command_run(options: RunOptions) -> Result<i32, String> {
             if let Some(indexes) = suite_result_indexes.get(&suite_key) {
                 for idx in indexes {
                     if let Some(result) = results.get_mut(*idx) {
-                        if after_all_exec.status == "failed" {
-                            result.status = "failed".to_string();
+                        if hook_blocked(&after_all_exec.status) {
+                            result.status =
+                                worse_status(&result.status, &after_all_exec.status).to_string();
                             result
                                 .errors
                                 .push(format!("teardown failure in afterAll: {}", after_all_exec.message));

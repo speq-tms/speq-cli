@@ -13,6 +13,44 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// The line between `failed` and `error` is one question: **did the service
+/// answer?**
+///
+/// `failed` — a response arrived and did not satisfy an expectation. That is a
+/// finding about the service under test.
+///
+/// `error` — there is no answer to judge. Either the request never completed
+/// (connection refused, DNS failure, TLS failure, timeout, proxy failure), or
+/// the spec could not be turned into a request at all (an unreadable schema, an
+/// unresolvable fixture, a placeholder bound to nothing). That is a finding
+/// about the run, and it tells a developer to start the service or fix the
+/// spec rather than to fix the code.
+pub const STATUS_PASSED: &str = "passed";
+pub const STATUS_FAILED: &str = "failed";
+pub const STATUS_ERROR: &str = "error";
+pub const STATUS_PENDING: &str = "pending";
+
+/// Rolls two outcomes up into the one a test reports.
+///
+/// `failed` outranks `error`: a wrong answer is a statement about the service,
+/// and a run that produced even one such statement is reported as a failure so
+/// the stronger finding is not masked by an infrastructure problem elsewhere in
+/// the same test.
+pub fn worse_status<'a>(current: &'a str, incoming: &'a str) -> &'a str {
+    fn rank(status: &str) -> u8 {
+        match status {
+            STATUS_FAILED => 2,
+            STATUS_ERROR => 1,
+            _ => 0,
+        }
+    }
+    if rank(incoming) > rank(current) {
+        incoming
+    } else {
+        current
+    }
+}
+
 /// A built client plus the budget it was built with. The budget travels with
 /// the client because a timeout failure has to name the budget it blew, and a
 /// step that narrows `timeoutMs` names its own instead.
@@ -788,6 +826,14 @@ fn with_template_source(message: String, source: &Option<String>) -> String {
     }
 }
 
+/// Evaluates a step's assertions against the response.
+///
+/// The third element of the return is true when at least one assertion could
+/// not be evaluated at all — an unreadable schema file, a schema that does not
+/// compile, an assertion type the runtime does not implement. Those are faults
+/// in the spec, not answers from the service, so the step reports `error`
+/// rather than `failed`. A plain mismatch, and a response that is simply not
+/// JSON, leave it false: the service answered, and the answer was wrong.
 fn run_assertions(
     assertions: &[Assertion],
     status: u16,
@@ -795,9 +841,10 @@ fn run_assertions(
     runtime_paths: &RuntimePaths,
     schema_cache: &mut HashMap<String, JSONSchema>,
     vars: &BTreeMap<String, Value>,
-) -> (Vec<AssertionRunResult>, Vec<String>) {
+) -> (Vec<AssertionRunResult>, Vec<String>, bool) {
     let mut details = Vec::new();
     let mut errors = Vec::new();
+    let mut faulted = false;
     let parsed_json = serde_json::from_str::<Value>(body).ok();
 
     for (idx, assertion) in assertions.iter().enumerate() {
@@ -818,6 +865,7 @@ fn run_assertions(
                 "unresolved_template: '{}' in assert[{}] of this step is not bound to any variable",
                 unresolved, idx
             );
+            faulted = true;
             errors.push(message.clone());
             details.push(AssertionRunResult {
                 assertion_type: assertion.assertion_type.clone(),
@@ -1057,48 +1105,59 @@ fn run_assertions(
                     continue;
                 };
 
+                // A schema that cannot be loaded or compiled is a broken spec;
+                // a document that does not match a schema that loaded fine is a
+                // wrong answer. Only the first is an `error`.
+                enum SchemaOutcome {
+                    Valid,
+                    Mismatch(String),
+                    Fault(String),
+                }
+
                 let validate_result = if let Some(schema_ref) = assertion.r#ref.as_deref() {
                     match resolve_ref_schema(schema_ref, runtime_paths, schema_cache) {
                         Ok(cache_key) => {
                             if let Some(schema) = schema_cache.get(&cache_key) {
                                 match schema.validate(target_json) {
-                                    Ok(()) => Ok(()),
+                                    Ok(()) => SchemaOutcome::Valid,
                                     Err(errs) => {
                                         let reason = errs
                                             .take(3)
                                             .map(|e| e.to_string())
                                             .collect::<Vec<_>>()
                                             .join("; ");
-                                        Err(reason)
+                                        SchemaOutcome::Mismatch(reason)
                                     }
                                 }
                             } else {
-                                Err(format!("internal: schema cache miss for '{schema_ref}'"))
+                                SchemaOutcome::Fault(format!(
+                                    "internal: schema cache miss for '{schema_ref}'"
+                                ))
                             }
                         }
-                        Err(e) => Err(e),
+                        Err(e) => SchemaOutcome::Fault(e),
                     }
                 } else if let Some(inline_schema) = assertion.inline.as_ref() {
                     match JSONSchema::compile(inline_schema) {
                         Ok(compiled) => match compiled.validate(target_json) {
-                            Ok(()) => Ok(()),
+                            Ok(()) => SchemaOutcome::Valid,
                             Err(errs) => {
                                 let reason = errs
                                     .take(3)
                                     .map(|e| e.to_string())
                                     .collect::<Vec<_>>()
                                     .join("; ");
-                                Err(reason)
+                                SchemaOutcome::Mismatch(reason)
                             }
                         },
-                        Err(e) => Err(format!("invalid inline JSON Schema: {e}")),
+                        Err(e) => SchemaOutcome::Fault(format!("invalid inline JSON Schema: {e}")),
                     }
                 } else {
-                    Err("schema assertion requires 'ref' or 'inline'".to_string())
+                    SchemaOutcome::Fault("schema assertion requires 'ref' or 'inline'".to_string())
                 };
 
                 match validate_result {
-                    Ok(()) => {
+                    SchemaOutcome::Valid => {
                         let source = assertion
                             .r#ref
                             .clone()
@@ -1111,8 +1170,20 @@ fn run_assertions(
                             expected: None,
                         });
                     }
-                    Err(reason) => {
+                    SchemaOutcome::Mismatch(reason) => {
                         let message = format!("schema assertion failed: {reason}");
+                        errors.push(message.clone());
+                        details.push(AssertionRunResult {
+                            assertion_type: "schema".to_string(),
+                            status: "failed".to_string(),
+                            message,
+                            path: None,
+                            expected: None,
+                        });
+                    }
+                    SchemaOutcome::Fault(reason) => {
+                        let message = format!("schema assertion could not be evaluated: {reason}");
+                        faulted = true;
                         errors.push(message.clone());
                         details.push(AssertionRunResult {
                             assertion_type: "schema".to_string(),
@@ -1126,6 +1197,7 @@ fn run_assertions(
             }
             other => {
                 let message = format!("unsupported assertion type in runtime: {}", other);
+                faulted = true;
                 errors.push(message.clone());
                 details.push(AssertionRunResult {
                     assertion_type: other.to_string(),
@@ -1150,7 +1222,20 @@ fn run_assertions(
             }
         }
     }
-    (details, errors)
+    (details, errors, faulted)
+}
+
+/// Status for a step whose response arrived: `passed` when nothing complained,
+/// `error` when an assertion could not be evaluated, `failed` when one was
+/// evaluated and did not hold.
+fn assertion_status(assertion_errors: &[String], faulted: bool) -> &'static str {
+    if assertion_errors.is_empty() {
+        STATUS_PASSED
+    } else if faulted {
+        STATUS_ERROR
+    } else {
+        STATUS_FAILED
+    }
 }
 
 async fn execute_api_step(
@@ -1170,7 +1255,7 @@ async fn execute_api_step(
         Err(_) => {
             return StepRunResult {
                 name: step.name.clone(),
-                status: "failed".to_string(),
+                status: STATUS_ERROR.to_string(),
                 message: format!("invalid method '{}'", step.method),
                 response_status: None,
                 duration_ms: step_started.elapsed().as_millis(),
@@ -1212,7 +1297,7 @@ async fn execute_api_step(
                 Err(e) => {
                     return StepRunResult {
                         name: step.name.clone(),
-                        status: "failed".to_string(),
+                        status: STATUS_ERROR.to_string(),
                         message: e,
                         response_status: None,
                         duration_ms: step_started.elapsed().as_millis(),
@@ -1227,7 +1312,7 @@ async fn execute_api_step(
             Err(e) => {
                 return StepRunResult {
                     name: step.name.clone(),
-                    status: "failed".to_string(),
+                    status: STATUS_ERROR.to_string(),
                     message: e,
                     response_status: None,
                     duration_ms: step_started.elapsed().as_millis(),
@@ -1248,7 +1333,7 @@ async fn execute_api_step(
         if !gen_errors.is_empty() {
             return StepRunResult {
                 name: step.name.clone(),
-                status: "failed".to_string(),
+                status: STATUS_ERROR.to_string(),
                 message: gen_errors.join("; "),
                 response_status: None,
                 duration_ms: step_started.elapsed().as_millis(),
@@ -1288,7 +1373,7 @@ async fn execute_api_step(
     if let Some((placeholder, location)) = unresolved {
         return StepRunResult {
             name: step.name.clone(),
-            status: "failed".to_string(),
+            status: STATUS_ERROR.to_string(),
             message: format!(
                 "unresolved_template: '{}' in {} is not bound to any variable",
                 placeholder, location
@@ -1397,9 +1482,11 @@ async fn execute_api_step(
 
         match outcome {
             RequestOutcome::NetworkFail { message } => {
+                // No response arrived, so there is nothing to judge: `error`,
+                // not `failed`.
                 return StepRunResult {
                     name: step.name.clone(),
-                    status: "failed".to_string(),
+                    status: STATUS_ERROR.to_string(),
                     message,
                     response_status: None,
                     duration_ms: step_started.elapsed().as_millis(),
@@ -1432,13 +1519,13 @@ async fn execute_api_step(
                 if let Some(condition) = &step.condition {
                     if check_condition(condition, &body) {
                         // Condition met — run assertions and return
-                        let (assertion_results, assertion_errors) = run_assertions(
+                        let (assertion_results, assertion_errors, assertions_faulted) = run_assertions(
                             &step.assertions, status, &body, runtime_paths, &mut cache.schema_cache, vars,
                         );
                         let wait_duration = waiter_start.elapsed().as_millis() as u64;
                         return StepRunResult {
                             name: step.name.clone(),
-                            status: if assertion_errors.is_empty() { "passed".to_string() } else { "failed".to_string() },
+                            status: assertion_status(&assertion_errors, assertions_faulted).to_string(),
                             message: if assertion_errors.is_empty() {
                                 format!("OK ({}) — condition met", status)
                             } else {
@@ -1496,7 +1583,7 @@ async fn execute_api_step(
                 }
 
                 // No condition — run assertions and return
-                let (assertion_results, assertion_errors) = run_assertions(
+                let (assertion_results, assertion_errors, assertions_faulted) = run_assertions(
                     &step.assertions, status, &body, runtime_paths, &mut cache.schema_cache, vars,
                 );
                 let attempts_field = if total_attempts > 1 { Some(total_attempts) } else { None };
@@ -1516,7 +1603,7 @@ async fn execute_api_step(
                 } else {
                     StepRunResult {
                         name: step.name.clone(),
-                        status: "failed".to_string(),
+                        status: assertion_status(&assertion_errors, assertions_faulted).to_string(),
                         message: assertion_errors.join("; "),
                         response_status: Some(status),
                         duration_ms: step_started.elapsed().as_millis(),
@@ -1571,7 +1658,7 @@ pub async fn run_test(
                 title: test.title.clone(),
                 tags: test.tags.clone(),
                 file: rel_file,
-                status: "failed".to_string(),
+                status: STATUS_ERROR.to_string(),
                 duration_ms: started.elapsed().as_millis(),
                 errors: vec![e],
                 steps: Vec::new(),
@@ -1595,7 +1682,7 @@ pub async fn run_test(
                 title: test.title.clone(),
                 tags: test.tags.clone(),
                 file: rel_file,
-                status: "failed".to_string(),
+                status: STATUS_ERROR.to_string(),
                 duration_ms: started.elapsed().as_millis(),
                 errors: gen_errors,
                 steps: Vec::new(),
@@ -1654,21 +1741,39 @@ pub async fn run_test(
     )
     .await;
 
+    // Precedence, per speq-tms/speq-docs#64: `failed` outranks `error`. Anything
+    // in `errors` that never produced a step result -- there should be none --
+    // still counts as a failure rather than being silently dropped.
+    let rolled_up = test_status_from_steps(&step_results, &errors);
+
     TestRunResult {
         id: test.id.clone(),
         title: test.title.clone(),
         tags: test.tags.clone(),
         file: rel_file,
-        status: if errors.is_empty() {
-            "passed".to_string()
-        } else {
-            "failed".to_string()
-        },
+        status: rolled_up.to_string(),
         duration_ms: started.elapsed().as_millis(),
         errors,
         steps: step_results,
         setup_steps: Vec::new(),
         teardown_steps: Vec::new(),
+    }
+}
+
+/// Rolls a test's step outcomes into the test's own status.
+///
+/// `failed` outranks `error`: a step that got a wrong answer says something
+/// about the service, and that statement should not be downgraded because some
+/// other step in the same test could not reach it.
+fn test_status_from_steps(step_results: &[StepRunResult], errors: &[String]) -> &'static str {
+    if step_results.iter().any(|s| s.status == STATUS_FAILED) {
+        STATUS_FAILED
+    } else if step_results.iter().any(|s| s.status == STATUS_ERROR) {
+        STATUS_ERROR
+    } else if errors.is_empty() {
+        STATUS_PASSED
+    } else {
+        STATUS_FAILED
     }
 }
 
@@ -1751,7 +1856,7 @@ async fn run_step_group(
                                 errors.push(msg.clone());
                                 step_results.push(StepRunResult {
                                     name: step.name.clone(),
-                                    status: "failed".to_string(),
+                                    status: STATUS_ERROR.to_string(),
                                     message: msg,
                                     response_status: None,
                                     duration_ms: 0,
@@ -1783,7 +1888,7 @@ async fn run_step_group(
                                     errors.push(msg.clone());
                                     step_results.push(StepRunResult {
                                         name: step.name.clone(),
-                                        status: "failed".to_string(),
+                                        status: STATUS_ERROR.to_string(),
                                         message: msg,
                                         response_status: None,
                                         duration_ms: 0,
@@ -1810,7 +1915,7 @@ async fn run_step_group(
                                 errors.push(msg.clone());
                                 step_results.push(StepRunResult {
                                     name: action_step.name.clone(),
-                                    status: "failed".to_string(),
+                                    status: STATUS_ERROR.to_string(),
                                     message: msg,
                                     response_status: None,
                                     duration_ms: 0,
@@ -1829,7 +1934,7 @@ async fn run_step_group(
                             if let (Some(step_id), Some(resp)) = (&action_step.id, &result.response) {
                                 id_responses.insert(step_id.clone(), resp.body.clone());
                             }
-                            if result.status == "failed" {
+                            if result.status == STATUS_FAILED || result.status == STATUS_ERROR {
                                 errors.push(result.message.clone());
                                 action_had_failure = true;
                             }
@@ -1848,7 +1953,7 @@ async fn run_step_group(
                                             errors.push(msg.clone());
                                             step_results.push(StepRunResult {
                                                 name: step.name.clone(),
-                                                status: "failed".to_string(),
+                                                status: STATUS_ERROR.to_string(),
                                                 message: msg,
                                                 response_status: None,
                                                 duration_ms: 0,
@@ -1869,7 +1974,7 @@ async fn run_step_group(
                         errors.push(msg.clone());
                         step_results.push(StepRunResult {
                             name: step.name.clone(),
-                            status: "failed".to_string(),
+                            status: STATUS_ERROR.to_string(),
                             message: msg,
                             response_status: None,
                             duration_ms: 0,
@@ -1892,7 +1997,7 @@ async fn run_step_group(
                         for reusable in reusable_steps {
                             let result =
                                 execute_api_step(http, vars, base_url, env_headers, &reusable, runtime_paths, cache, retry_config).await;
-                            if result.status == "failed" {
+                            if result.status == STATUS_FAILED || result.status == STATUS_ERROR {
                                 errors.push(result.message.clone());
                             }
                             bind_result_if_identified(vars, &reusable, &result);
@@ -1903,7 +2008,7 @@ async fn run_step_group(
                         errors.push(e.clone());
                         step_results.push(StepRunResult {
                             name: step.name.clone(),
-                            status: "failed".to_string(),
+                            status: STATUS_ERROR.to_string(),
                             message: e,
                             response_status: None,
                             duration_ms: 0,
@@ -1920,7 +2025,7 @@ async fn run_step_group(
                     errors.push(msg.clone());
                     step_results.push(StepRunResult {
                         name: step.name.clone(),
-                        status: "failed".to_string(),
+                        status: STATUS_ERROR.to_string(),
                         message: msg,
                         response_status: None,
                         duration_ms: 0,
@@ -1934,7 +2039,7 @@ async fn run_step_group(
             }
         } else {
             let result = execute_api_step(http, vars, base_url, env_headers, step, runtime_paths, cache, retry_config).await;
-            if result.status == "failed" {
+            if result.status == STATUS_FAILED || result.status == STATUS_ERROR {
                 errors.push(result.message.clone());
             }
             bind_result_if_identified(vars, step, &result);
@@ -1943,10 +2048,11 @@ async fn run_step_group(
     }
 }
 
-/// Publish a passing step's response under its `id`. A failed step binds nothing,
-/// so a later step reading it fails loudly instead of quietly using a bad response.
+/// Publish a passing step's response under its `id`. A step that failed or
+/// errored binds nothing, so a later step reading it says so loudly instead of
+/// quietly using a bad response.
 fn bind_result_if_identified(vars: &mut BTreeMap<String, Value>, step: &Step, result: &StepRunResult) {
-    if result.status != "passed" {
+    if result.status != STATUS_PASSED {
         return;
     }
     if let (Some(step_id), Some(response)) = (&step.id, &result.response) {
@@ -2154,7 +2260,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unresolved_placeholder_fails_the_step_instead_of_being_sent() {
+    async fn unresolved_placeholder_errors_the_step_instead_of_being_sent() {
         use httpmock::prelude::*;
 
         let server = MockServer::start_async().await;
@@ -2197,7 +2303,10 @@ mod tests {
         .await;
 
         assert_eq!(step_results.len(), 1);
-        assert_eq!(step_results[0].status, "failed");
+        assert_eq!(
+            step_results[0].status, STATUS_ERROR,
+            "no request was built, so there is no answer to call wrong"
+        );
         assert!(
             step_results[0].message.contains("unresolved_template"),
             "expected unresolved_template, got: {}",
@@ -2357,7 +2466,7 @@ mod tests {
             inline: None,
         }];
         let mut cache = HashMap::new();
-        let (_details, errors) = run_assertions(&assertions, 200, r#"{"id":1}"#, &runtime_paths, &mut cache, &BTreeMap::new());
+        let (_details, errors, _faulted) = run_assertions(&assertions, 200, r#"{"id":1}"#, &runtime_paths, &mut cache, &BTreeMap::new());
         assert!(errors.is_empty());
     }
 
@@ -2380,7 +2489,7 @@ mod tests {
             })),
         }];
         let mut cache = HashMap::new();
-        let (_details, errors) = run_assertions(&assertions, 200, r#"{"id":1}"#, &runtime_paths, &mut cache, &BTreeMap::new());
+        let (_details, errors, _faulted) = run_assertions(&assertions, 200, r#"{"id":1}"#, &runtime_paths, &mut cache, &BTreeMap::new());
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("schema assertion failed"));
     }
@@ -3417,7 +3526,10 @@ actions:
         )
         .await;
 
-        assert_eq!(result.status, "failed");
+        assert_eq!(
+            result.status, STATUS_ERROR,
+            "a request that never returned is an error, not a failed expectation"
+        );
         assert_eq!(
             result.message, "timeout: request exceeded 300ms budget",
             "timeout must name its budget, not surface a generic transport error"
@@ -3448,7 +3560,7 @@ actions:
         )
         .await;
 
-        assert_eq!(result.status, "failed");
+        assert_eq!(result.status, STATUS_ERROR);
         assert_eq!(result.message, "timeout: request exceeded 250ms budget");
         assert!(
             started.elapsed() < Duration::from_secs(5),
@@ -3477,7 +3589,7 @@ actions:
         )
         .await;
 
-        assert_eq!(result.status, "failed");
+        assert_eq!(result.status, STATUS_ERROR);
         assert_eq!(result.attempts_used, Some(3), "a timeout is a retryable network error");
         assert_eq!(
             result.message,
@@ -3528,7 +3640,7 @@ actions:
         }
     }
 
-    fn run_asserts(assertions: &[Assertion], body: &str) -> (Vec<AssertionRunResult>, Vec<String>) {
+    fn run_asserts(assertions: &[Assertion], body: &str) -> (Vec<AssertionRunResult>, Vec<String>, bool) {
         let root = make_tmp_dir("assert-tpl");
         let runtime_paths = RuntimePaths {
             schemas_root: root.join("schemas"),
@@ -3545,7 +3657,7 @@ actions:
             "$.postId",
             Value::String("{{created.response.body.id}}".to_string()),
         )];
-        let (details, errors) = run_asserts(&assertions, r#"{"postId":101}"#);
+        let (details, errors, _faulted) = run_asserts(&assertions, r#"{"postId":101}"#);
 
         assert!(
             errors.is_empty(),
@@ -3564,7 +3676,7 @@ actions:
             "$.done",
             Value::String("{{created.response.body.done}}".to_string()),
         )];
-        let (_details, errors) = run_asserts(&assertions, r#"{"done":false}"#);
+        let (_details, errors, _faulted) = run_asserts(&assertions, r#"{"done":false}"#);
         assert!(errors.is_empty(), "expected a boolean comparison, got: {errors:?}");
     }
 
@@ -3574,7 +3686,7 @@ actions:
             "$.slug",
             Value::String("post-{{created.response.body.id}}".to_string()),
         )];
-        let (_details, errors) = run_asserts(&assertions, r#"{"slug":"post-101"}"#);
+        let (_details, errors, _faulted) = run_asserts(&assertions, r#"{"slug":"post-101"}"#);
         assert!(errors.is_empty(), "expected string interpolation, got: {errors:?}");
     }
 
@@ -3588,7 +3700,7 @@ actions:
                 "meta": { "location": "{{created.response.headers.location}}" }
             }),
         )];
-        let (_details, errors) = run_asserts(
+        let (_details, errors, _faulted) = run_asserts(
             &assertions,
             r#"{"echo":{"id":101,"labels":["hello","static"],"meta":{"location":"/posts/101"}}}"#,
         );
@@ -3611,7 +3723,7 @@ actions:
             fixtures_root: root.join("fixtures"),
         };
         let mut cache = HashMap::new();
-        let (_details, errors) =
+        let (_details, errors, _faulted) =
             run_assertions(&assertions, 201, "{}", &runtime_paths, &mut cache, &captured_vars());
         assert!(errors.is_empty(), "expected 201 to match the captured status, got: {errors:?}");
     }
@@ -3634,7 +3746,7 @@ actions:
                 inline: None,
             },
         ];
-        let (_details, errors) = run_asserts(&assertions, r#"{"t":"hello"}"#);
+        let (_details, errors, _faulted) = run_asserts(&assertions, r#"{"t":"hello"}"#);
         assert!(errors.is_empty(), "expected both to render, got: {errors:?}");
     }
 
@@ -3644,7 +3756,7 @@ actions:
             "$.id",
             Value::String("{{nosuch.response.body.id}}".to_string()),
         )];
-        let (details, errors) = run_asserts(&assertions, r#"{"id":101}"#);
+        let (details, errors, _faulted) = run_asserts(&assertions, r#"{"id":101}"#);
 
         assert_eq!(errors.len(), 1, "an unbound placeholder must not compare as a literal");
         assert!(
@@ -3662,7 +3774,7 @@ actions:
             "$.postId",
             Value::String("{{created.response.body.id}}".to_string()),
         )];
-        let (details, errors) = run_asserts(&assertions, r#"{"postId":999}"#);
+        let (details, errors, _faulted) = run_asserts(&assertions, r#"{"postId":999}"#);
 
         assert_eq!(errors.len(), 1);
         assert!(
@@ -3681,7 +3793,7 @@ actions:
     #[test]
     fn an_untemplated_failure_message_is_unchanged() {
         let assertions = vec![assert_json("$.postId", Value::Number(7.into()))];
-        let (_details, errors) = run_asserts(&assertions, r#"{"postId":999}"#);
+        let (_details, errors, _faulted) = run_asserts(&assertions, r#"{"postId":999}"#);
         assert_eq!(
             errors[0], "json assertion failed at '$.postId': expected 7, got 999",
             "a literal expectation gains no template suffix"
@@ -3701,7 +3813,183 @@ actions:
                 "required": ["id"]
             })),
         }];
-        let (_details, errors) = run_asserts(&assertions, r#"{"id":101}"#);
+        let (_details, errors, _faulted) = run_asserts(&assertions, r#"{"id":101}"#);
         assert!(errors.is_empty(), "schema assertions are untouched: {errors:?}");
+    }
+
+    // --- error vs failed (speq-tms/speq-docs#64) ---------------------------
+    //
+    // One question separates them: did the service answer? These pin both sides
+    // of that line and the order they roll up in.
+
+    #[test]
+    fn a_failure_outranks_an_error_when_a_test_rolls_up() {
+        assert_eq!(worse_status(STATUS_ERROR, STATUS_FAILED), STATUS_FAILED);
+        assert_eq!(worse_status(STATUS_FAILED, STATUS_ERROR), STATUS_FAILED);
+        assert_eq!(worse_status(STATUS_PASSED, STATUS_ERROR), STATUS_ERROR);
+        assert_eq!(worse_status(STATUS_PASSED, STATUS_PASSED), STATUS_PASSED);
+    }
+
+    #[test]
+    fn a_test_is_error_only_when_nothing_in_it_actually_failed() {
+        let step = |status: &str| StepRunResult {
+            name: "s".to_string(),
+            status: status.to_string(),
+            message: String::new(),
+            response_status: None,
+            duration_ms: 0,
+            request: None,
+            response: None,
+            assertions: Vec::new(),
+            attempts_used: None,
+            wait_duration_ms: None,
+        };
+        let no_errors: Vec<String> = Vec::new();
+
+        assert_eq!(
+            test_status_from_steps(&[step(STATUS_ERROR), step(STATUS_PASSED)], &no_errors),
+            STATUS_ERROR
+        );
+        assert_eq!(
+            test_status_from_steps(&[step(STATUS_ERROR), step(STATUS_FAILED)], &no_errors),
+            STATUS_FAILED,
+            "a real finding must not be masked by an unreachable step next to it"
+        );
+        assert_eq!(
+            test_status_from_steps(&[step(STATUS_PASSED)], &no_errors),
+            STATUS_PASSED
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_host_errors_the_step() {
+        // Bind a port, learn its number, drop the listener: nothing is there.
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            listener.local_addr().expect("addr").port()
+        };
+        let http = build_http_runtime(
+            &HttpConfig { timeout_ms: Some(2_000), ..Default::default() },
+            Path::new("."),
+        )
+        .expect("client builds");
+        let mut step = timeout_probe_step(format!("http://127.0.0.1:{}/orders", port), None);
+        step.assertions = vec![status_assert(200)];
+        let mut cache = RuntimeCaches::default();
+
+        let result = execute_api_step(
+            &http, &BTreeMap::new(), "", &BTreeMap::new(), &step,
+            &probe_paths("unreachable"), &mut cache, None,
+        )
+        .await;
+
+        assert_eq!(result.status, STATUS_ERROR, "message was: {}", result.message);
+        assert!(result.response.is_none(), "there was no response to record");
+    }
+
+    #[tokio::test]
+    async fn a_wrong_expectation_against_a_reachable_host_stays_failed() {
+        use httpmock::prelude::*;
+
+        let server = MockServer::start_async().await;
+        server
+            .mock_async(|when, then| {
+                when.method(GET);
+                then.status(200).body(r#"{"ok":true}"#);
+            })
+            .await;
+
+        let http = test_http_runtime();
+        let mut step = timeout_probe_step(format!("{}/orders", server.base_url()), None);
+        step.assertions = vec![status_assert(418)];
+        let mut cache = RuntimeCaches::default();
+
+        let result = execute_api_step(
+            &http, &BTreeMap::new(), "", &BTreeMap::new(), &step,
+            &probe_paths("wrong-expectation"), &mut cache, None,
+        )
+        .await;
+
+        assert_eq!(
+            result.status, STATUS_FAILED,
+            "the service answered, so this is a finding about the service"
+        );
+        assert_eq!(result.response_status, Some(200));
+    }
+
+    #[tokio::test]
+    async fn a_schema_that_cannot_be_loaded_errors_the_step() {
+        use httpmock::prelude::*;
+
+        let server = MockServer::start_async().await;
+        server
+            .mock_async(|when, then| {
+                when.method(GET);
+                then.status(200).body(r#"{"ok":true}"#);
+            })
+            .await;
+
+        let http = test_http_runtime();
+        let mut step = timeout_probe_step(format!("{}/orders", server.base_url()), None);
+        step.assertions = vec![Assertion {
+            assertion_type: "schema".to_string(),
+            path: None,
+            expected: None,
+            r#ref: Some("nowhere/missing.schema.json".to_string()),
+            inline: None,
+        }];
+        let mut cache = RuntimeCaches::default();
+
+        let result = execute_api_step(
+            &http, &BTreeMap::new(), "", &BTreeMap::new(), &step,
+            &probe_paths("missing-schema"), &mut cache, None,
+        )
+        .await;
+
+        assert_eq!(
+            result.status, STATUS_ERROR,
+            "an assertion that could not be evaluated is a broken spec, not a wrong answer; message was: {}",
+            result.message
+        );
+    }
+
+    #[tokio::test]
+    async fn a_document_that_does_not_match_a_loaded_schema_stays_failed() {
+        use httpmock::prelude::*;
+
+        let server = MockServer::start_async().await;
+        server
+            .mock_async(|when, then| {
+                when.method(GET);
+                then.status(200).body(r#"{"id":"not-a-number"}"#);
+            })
+            .await;
+
+        let http = test_http_runtime();
+        let mut step = timeout_probe_step(format!("{}/orders", server.base_url()), None);
+        step.assertions = vec![Assertion {
+            assertion_type: "schema".to_string(),
+            path: None,
+            expected: None,
+            r#ref: None,
+            inline: Some(serde_json::json!({
+                "type": "object",
+                "properties": { "id": { "type": "integer" } },
+                "required": ["id"]
+            })),
+        }];
+        let mut cache = RuntimeCaches::default();
+
+        let result = execute_api_step(
+            &http, &BTreeMap::new(), "", &BTreeMap::new(), &step,
+            &probe_paths("schema-mismatch"), &mut cache, None,
+        )
+        .await;
+
+        assert_eq!(
+            result.status, STATUS_FAILED,
+            "the schema compiled and the document did not match it; message was: {}",
+            result.message
+        );
     }
 }
