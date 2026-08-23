@@ -61,16 +61,22 @@ fn validate_fixture_refs(
     errors
 }
 
-/// Only the transport policy is read here; the rest of an environment file is
-/// free-form variables that `validate` has nothing to say about.
+/// Only the transport policy and the credentials are read here; the rest of an
+/// environment file is free-form variables that `validate` has nothing to say
+/// about.
 #[derive(Debug, serde::Deserialize)]
 struct EnvHttpProbe {
     #[serde(default)]
     http: Option<HttpConfig>,
+    /// Never used, only parsed: deserialising it is what rejects a malformed
+    /// block, and a credential is not something to carry around for no reason.
+    #[serde(default)]
+    #[allow(dead_code)]
+    auth: Option<crate::auth::AuthSpec>,
 }
 
-/// A malformed `http` block in an environment file otherwise surfaces only on
-/// the first request of a run against that environment.
+/// A malformed `http` or `auth` block in an environment file otherwise surfaces
+/// only on the first request of a run against that environment.
 fn validate_environment_files(environments_root: &Path) -> Vec<String> {
     let mut errors = Vec::new();
     if !environments_root.is_dir() {
