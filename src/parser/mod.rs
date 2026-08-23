@@ -1,3 +1,4 @@
+use crate::auth::AuthSpec;
 use crate::generator::{validate_gen_in_value, validate_gen_in_variables};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -80,6 +81,11 @@ pub struct Step {
     /// environment `http.timeoutMs` for this step only.
     #[serde(default, rename = "timeoutMs")]
     pub timeout_ms: Option<u64>,
+    /// Credentials for this step alone, overriding whatever the suite or the
+    /// environment set. `auth: none` opts out entirely -- a login endpoint must
+    /// not be sent the credentials it is being asked to issue.
+    #[serde(default)]
+    pub auth: Option<AuthSpec>,
     /// Keep the group running past this step's failure. The step is still
     /// recorded as failed and the test still fails -- this only says that the
     /// steps after it are still worth running.
@@ -125,6 +131,10 @@ pub struct SuiteSection {
     pub variables: BTreeMap<String, Value>,
     #[serde(default)]
     pub imports: Vec<ImportSpec>,
+    /// Credentials for every test under this suite, overriding the
+    /// environment and overridden by a step.
+    #[serde(default)]
+    pub auth: Option<AuthSpec>,
     #[serde(default, rename = "beforeAll")]
     pub before_all: Vec<Step>,
     #[serde(default, rename = "beforeEach")]

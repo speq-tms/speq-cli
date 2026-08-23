@@ -1,3 +1,4 @@
+use crate::auth::{AuthSpec, EffectiveAuth};
 use crate::cli::discovery::discover_speq_root;
 use crate::cli::files::{collect_suite_init_files, collect_yaml_files, relative_unix};
 use crate::coverage::{compute_coverage, load_openapi_endpoints, CoverageReport};
@@ -49,6 +50,11 @@ struct EnvYaml {
     /// Transport policy narrowing the manifest's `http` block.
     #[serde(default)]
     http: Option<HttpConfig>,
+    /// Credentials for every request of the run. Declared here and not among
+    /// the variables below, which is why the field has to be named: `extra`
+    /// would otherwise swallow it and turn a credential into a template value.
+    #[serde(default)]
+    auth: Option<AuthSpec>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml::Value>,
 }
@@ -58,7 +64,7 @@ struct EnvConfig {
     base_url: String,
     headers: BTreeMap<String, String>,
     vars: BTreeMap<String, serde_json::Value>,
-    http: Option<HttpConfig>,
+    http: Option<HttpConfig>,    auth: Option<AuthSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +109,8 @@ pub struct SummaryReport {
 #[derive(Debug, Clone)]
 struct SuiteExecutionContext {
     suite_key: String,
+    /// Credentials the nearest enclosing suite declared, if any.
+    suite_auth: Option<AuthSpec>,
     suite_variables: BTreeMap<String, serde_json::Value>,
     suite_imports: Vec<ImportSpec>,
     before_all: Vec<Step>,
@@ -207,6 +215,7 @@ fn read_env_config(
         headers: parsed.headers,
         vars,
         http: parsed.http,
+        auth: parsed.auth,
     })
 }
 
@@ -259,11 +268,16 @@ fn build_suite_execution_context(
     let mut before_each = Vec::new();
     let mut after_each = Vec::new();
     let mut imports = Vec::new();
+    let mut suite_auth = None;
 
     for init_path in &chain {
         if let Some(spec) = init_cache.get(init_path) {
             for (k, v) in &spec.suite.variables {
                 variables.insert(k.clone(), v.clone());
+            }
+            // The chain runs root to leaf, so the nearest suite that speaks wins.
+            if spec.suite.auth.is_some() {
+                suite_auth = spec.suite.auth.clone();
             }
             imports.extend(spec.suite.imports.clone());
             before_each.extend(spec.suite.before_each.clone());
@@ -285,12 +299,26 @@ fn build_suite_execution_context(
 
     SuiteExecutionContext {
         suite_key: suite_key_for_test(suites_root, test_file),
+        suite_auth,
         suite_variables: variables,
         suite_imports: imports,
         before_all,
         before_each,
         after_each,
         after_all,
+    }
+}
+
+/// The runtime a suite's tests run with: the run's own client and token cache,
+/// presenting whatever credentials the suite narrowed to. A suite that declares
+/// none inherits the environment's.
+fn http_for_suite(base: &HttpRuntime, ctx: &SuiteExecutionContext) -> HttpRuntime {
+    match &ctx.suite_auth {
+        Some(spec) => base.with_auth(Some(EffectiveAuth::new(
+            spec.clone(),
+            format!("suite '{}'", ctx.suite_key),
+        ))),
+        None => base.clone(),
     }
 }
 
@@ -750,6 +778,7 @@ pub async fn command_run(options: RunOptions) -> Result<i32, String> {
         headers: env_headers,
         vars: env_vars,
         http: env_http,
+        auth: env_auth,
     } = read_env_config(&discovered.root, &manifest, &env_name)?;
     if base_url.trim().is_empty() {
         return Err("baseUrl is required in selected environment file".to_string());
@@ -760,7 +789,8 @@ pub async fn command_run(options: RunOptions) -> Result<i32, String> {
         .clone()
         .unwrap_or_default()
         .merged_with(env_http.as_ref());
-    let http_runtime = build_http_runtime(&effective_http, &discovered.root)?;
+    let http_runtime = build_http_runtime(&effective_http, &discovered.root)?
+        .with_auth(env_auth.map(|spec| EffectiveAuth::new(spec, format!("environment '{env_name}'"))));
 
     let suites_root = discovered.root.join(manifest.suites_dir_or_default());
     let runtime_paths = RuntimePaths {
@@ -795,6 +825,7 @@ pub async fn command_run(options: RunOptions) -> Result<i32, String> {
 
         let rel = relative_unix(&discovered.root, &file);
         let suite_ctx = build_suite_execution_context(&suites_root, &file, &suite_init_cache);
+        let http_for_test = http_for_suite(&http_runtime, &suite_ctx);
         let mut effective_vars = env_vars.clone();
         for (k, v) in &suite_ctx.suite_variables {
             effective_vars.insert(k.clone(), v.clone());
@@ -816,7 +847,7 @@ pub async fn command_run(options: RunOptions) -> Result<i32, String> {
                 &runtime_paths,
                 &suite_ctx.suite_imports,
                 retry_cfg,
-                &http_runtime,
+                &http_for_test,
             )
             .await
             {
@@ -859,7 +890,7 @@ pub async fn command_run(options: RunOptions) -> Result<i32, String> {
             &runtime_paths,
             &suite_ctx.suite_imports,
             retry_cfg,
-            &http_runtime,
+            &http_for_test,
         )
         .await;
 
@@ -892,7 +923,7 @@ pub async fn command_run(options: RunOptions) -> Result<i32, String> {
                     &effective_vars,
                     &runtime_paths,
                     retry_cfg,
-                    &http_runtime,
+                    &http_for_test,
                 )
                 .await
             }
@@ -908,7 +939,7 @@ pub async fn command_run(options: RunOptions) -> Result<i32, String> {
                 &effective_vars,
                 &runtime_paths,
                 retry_cfg,
-                &http_runtime,
+                &http_for_test,
             )
             .await
         };
@@ -937,7 +968,7 @@ pub async fn command_run(options: RunOptions) -> Result<i32, String> {
             &runtime_paths,
             &suite_ctx.suite_imports,
             retry_cfg,
-            &http_runtime,
+            &http_for_test,
         )
         .await
         {
@@ -974,6 +1005,7 @@ pub async fn command_run(options: RunOptions) -> Result<i32, String> {
             continue;
         };
         let suite_ctx = build_suite_execution_context(&suites_root, &test_path, &suite_init_cache);
+        let http_for_test = http_for_suite(&http_runtime, &suite_ctx);
         let mut effective_vars = env_vars.clone();
         for (k, v) in &suite_ctx.suite_variables {
             effective_vars.insert(k.clone(), v.clone());
@@ -990,7 +1022,7 @@ pub async fn command_run(options: RunOptions) -> Result<i32, String> {
             &runtime_paths,
             &suite_ctx.suite_imports,
             manifest.retry.as_ref(),
-            &http_runtime,
+            &http_for_test,
         )
         .await
         {

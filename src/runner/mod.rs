@@ -1,3 +1,4 @@
+use crate::auth::{authorization_header, EffectiveAuth, TokenCache};
 use crate::fixtures::{load_fixture, materialize_fixture};
 use crate::generator::{resolve_gen_values, resolve_gen_variables};
 use crate::manifest::{BackoffStrategy, HttpConfig, RetryConfig, DEFAULT_REDIRECT_HOPS};
@@ -55,13 +56,24 @@ pub fn worse_status<'a>(current: &'a str, incoming: &'a str) -> &'a str {
     }
 }
 
-/// A built client plus the budget it was built with. The budget travels with
-/// the client because a timeout failure has to name the budget it blew, and a
-/// step that narrows `timeoutMs` names its own instead.
+/// How this run talks to the service: the client, the budget it was built
+/// with, the credentials it presents, and the tokens it has already bought.
+///
+/// The budget travels with the client because a timeout failure has to name the
+/// budget it blew, and a step that narrows `timeoutMs` names its own instead.
+/// Auth travels with it for the same reason in the other direction: a suite
+/// narrows the credentials for every request under it, so narrowing is a clone
+/// of the runtime rather than another argument threaded through every call.
 #[derive(Debug, Clone)]
 pub struct HttpRuntime {
     pub client: reqwest::Client,
     pub timeout_ms: u64,
+    /// Inherited credentials: the suite's if it declared any, otherwise the
+    /// environment's. A step may still override or refuse them.
+    pub auth: Option<EffectiveAuth>,
+    /// Shared by every clone, so narrowing auth for a suite never makes the run
+    /// buy a token it already holds.
+    pub tokens: TokenCache,
 }
 
 impl HttpRuntime {
@@ -69,6 +81,25 @@ impl HttpRuntime {
     /// otherwise the client's.
     pub fn budget_for(&self, step: &Step) -> u64 {
         step.timeout_ms.unwrap_or(self.timeout_ms)
+    }
+
+    /// Credentials in force for `step` — its own `auth` if it declares any,
+    /// otherwise what it inherited. `auth: none` is an answer, not a gap: it
+    /// arrives here as `AuthSpec::None` and presents nothing.
+    pub fn auth_for(&self, step: &Step) -> Option<EffectiveAuth> {
+        match &step.auth {
+            Some(spec) => Some(EffectiveAuth::new(
+                spec.clone(),
+                format!("step '{}'", step.name),
+            )),
+            None => self.auth.clone(),
+        }
+    }
+
+    /// The same run, presenting `auth`. The client and the token cache are
+    /// shared with the runtime it came from.
+    pub fn with_auth(&self, auth: Option<EffectiveAuth>) -> HttpRuntime {
+        HttpRuntime { auth, ..self.clone() }
     }
 }
 
@@ -151,7 +182,12 @@ pub fn build_http_runtime(cfg: &HttpConfig, speq_root: &Path) -> Result<HttpRunt
     let client = builder
         .build()
         .map_err(|e| format!("failed to build HTTP client: {e}"))?;
-    Ok(HttpRuntime { client, timeout_ms })
+    Ok(HttpRuntime {
+        client,
+        timeout_ms,
+        auth: None,
+        tokens: TokenCache::new(),
+    })
 }
 
 /// reqwest reports connect, read, and total-budget expiry all as timeouts;
@@ -1293,6 +1329,44 @@ async fn execute_api_step(
         rendered_headers.insert(k.clone(), render_template(v, vars));
     }
 
+    // Credentials fill the `Authorization` header, and only if nothing already
+    // wrote one: a header assembled by hand is a narrower statement of intent
+    // than a block declared a level up, and specs written before `auth` existed
+    // keep working unchanged.
+    //
+    // `auth: none` reaches here as a spec that presents nothing, which is how a
+    // login endpoint stays unauthenticated while everything around it is not.
+    let rendered_auth = http.auth_for(step).map(|a| a.rendered(|v| render_template(v, vars)));
+    if let Some(auth) = &rendered_auth {
+        let already_set = rendered_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("authorization"));
+        if !already_set {
+            match authorization_header(&http.client, &http.tokens, auth, false).await {
+                Ok(Some(value)) => {
+                    rendered_headers.insert("Authorization".to_string(), value);
+                }
+                Ok(None) => {}
+                Err(message) => {
+                    // No request was made and none can be: the run is at fault,
+                    // not the service, so this is `error` rather than `failed`.
+                    return StepRunResult {
+                        name: step.name.clone(),
+                        status: STATUS_ERROR.to_string(),
+                        message,
+                        response_status: None,
+                        duration_ms: step_started.elapsed().as_millis(),
+                        request: None,
+                        response: None,
+                        assertions: Vec::new(),
+                        attempts_used: None,
+                        wait_duration_ms: None,
+                    };
+                }
+            }
+        }
+    }
+
     let effective_body: Option<Value> = if let Some(bff) = &step.body_from_fixture {
         let fixture_path = runtime_paths.fixtures_root.join(&bff.r#ref);
         match load_fixture(&fixture_path) {
@@ -1407,79 +1481,106 @@ async fn execute_api_step(
         }
 
         let mut retry_attempt: u32 = 0;
+        // An OAuth2 token can be refused before its advertised expiry — revoked,
+        // rotated, or issued by a node whose clock disagrees. One 401 is worth a
+        // fresh token and a second look; a second 401 is the service's answer.
+        let mut reauth_spent = false;
 
         let outcome: RequestOutcome = 'retry: loop {
             retry_attempt += 1;
             total_attempts += 1;
 
-            let mut req = http.client.request(method.clone(), full_url.clone());
-            if let Some(step_timeout) = step.timeout_ms {
-                // Narrowest level wins: a step budget replaces the client's.
-                req = req.timeout(Duration::from_millis(step_timeout));
-            }
-            for (k, v) in &rendered_headers {
-                req = req.header(k, v);
-            }
-            if let Some(body) = &resolved_body {
-                req = req.json(body);
-            }
-
-            match req.send().await {
-                Ok(resp) => {
-                    let status = resp.status().as_u16();
-                    let mut resp_headers = BTreeMap::new();
-                    for (k, v) in resp.headers() {
-                        resp_headers.insert(k.to_string(), v.to_str().unwrap_or("<non-utf8>").to_string());
-                    }
-                    let body = resp.text().await.unwrap_or_default();
-
-                    let should_retry_status = effective_retry
-                        .map(|c| c.retry_on.status_codes.contains(&status))
-                        .unwrap_or(false);
-
-                    if should_retry_status && retry_attempt < max_attempts {
-                        let delay = compute_delay_ms(effective_retry.unwrap(), retry_attempt);
-                        if delay > 0 {
-                            tokio::time::sleep(Duration::from_millis(delay)).await;
-                        }
-                        continue 'retry;
-                    }
-
-                    if should_retry_status {
-                        break 'retry RequestOutcome::StatusRetryExhausted { status, resp_headers, body };
-                    } else {
-                        break 'retry RequestOutcome::Success { status, resp_headers, body };
-                    }
+            'send: loop {
+                let mut req = http.client.request(method.clone(), full_url.clone());
+                if let Some(step_timeout) = step.timeout_ms {
+                    // Narrowest level wins: a step budget replaces the client's.
+                    req = req.timeout(Duration::from_millis(step_timeout));
                 }
-                Err(e) => {
-                    let should_retry_network = effective_retry
-                        .map(|c| c.retry_on.network_errors)
-                        .unwrap_or(false);
+                for (k, v) in &rendered_headers {
+                    req = req.header(k, v);
+                }
+                if let Some(body) = &resolved_body {
+                    req = req.json(body);
+                }
 
-                    if should_retry_network && retry_attempt < max_attempts {
-                        let delay = compute_delay_ms(effective_retry.unwrap(), retry_attempt);
-                        if delay > 0 {
-                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                match req.send().await {
+                    Ok(resp) => {
+                        let status = resp.status().as_u16();
+
+                        if status == 401 && !reauth_spent {
+                            if let Some(auth) = rendered_auth.as_ref().filter(|a| a.is_oauth2()) {
+                                reauth_spent = true;
+                                match authorization_header(&http.client, &http.tokens, auth, true).await
+                                {
+                                    Ok(Some(value)) => {
+                                        rendered_headers.insert("Authorization".to_string(), value);
+                                        // Not a retry attempt: the retry policy is
+                                        // about a flaky service, this is about a
+                                        // credential the run itself let go stale.
+                                        continue 'send;
+                                    }
+                                    Ok(None) => {}
+                                    Err(message) => {
+                                        break 'retry RequestOutcome::NetworkFail { message };
+                                    }
+                                }
+                            }
                         }
-                        continue 'retry;
-                    }
 
-                    let msg = if is_timeout_error(&e) {
-                        let budget = http.budget_for(step);
-                        if should_retry_network {
-                            format!(
-                                "timeout: request exceeded {}ms budget after {} attempt(s)",
-                                budget, retry_attempt
-                            )
+                        let mut resp_headers = BTreeMap::new();
+                        for (k, v) in resp.headers() {
+                            resp_headers.insert(k.to_string(), v.to_str().unwrap_or("<non-utf8>").to_string());
+                        }
+                        let body = resp.text().await.unwrap_or_default();
+
+                        let should_retry_status = effective_retry
+                            .map(|c| c.retry_on.status_codes.contains(&status))
+                            .unwrap_or(false);
+
+                        if should_retry_status && retry_attempt < max_attempts {
+                            let delay = compute_delay_ms(effective_retry.unwrap(), retry_attempt);
+                            if delay > 0 {
+                                tokio::time::sleep(Duration::from_millis(delay)).await;
+                            }
+                            continue 'retry;
+                        }
+
+                        if should_retry_status {
+                            break 'retry RequestOutcome::StatusRetryExhausted { status, resp_headers, body };
                         } else {
-                            format!("timeout: request exceeded {}ms budget", budget)
+                            break 'retry RequestOutcome::Success { status, resp_headers, body };
                         }
-                    } else if should_retry_network {
-                        format!("retry_exhausted: request failed after {} attempt(s): {}", retry_attempt, e)
-                    } else {
-                        format!("request failed: {}", e)
-                    };
-                    break 'retry RequestOutcome::NetworkFail { message: msg };
+                    }
+                    Err(e) => {
+                        let should_retry_network = effective_retry
+                            .map(|c| c.retry_on.network_errors)
+                            .unwrap_or(false);
+
+                        if should_retry_network && retry_attempt < max_attempts {
+                            let delay = compute_delay_ms(effective_retry.unwrap(), retry_attempt);
+                            if delay > 0 {
+                                tokio::time::sleep(Duration::from_millis(delay)).await;
+                            }
+                            continue 'retry;
+                        }
+
+                        let msg = if is_timeout_error(&e) {
+                            let budget = http.budget_for(step);
+                            if should_retry_network {
+                                format!(
+                                    "timeout: request exceeded {}ms budget after {} attempt(s)",
+                                    budget, retry_attempt
+                                )
+                            } else {
+                                format!("timeout: request exceeded {}ms budget", budget)
+                            }
+                        } else if should_retry_network {
+                            format!("retry_exhausted: request failed after {} attempt(s): {}", retry_attempt, e)
+                        } else {
+                            format!("request failed: {}", e)
+                        };
+                        break 'retry RequestOutcome::NetworkFail { message: msg };
+                    }
                 }
             }
         };
@@ -2264,6 +2365,7 @@ fn bind_result_if_identified(vars: &mut BTreeMap<String, Value>, step: &Step, re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::{AuthSpec, ClientAuth, OAuth2Config};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     /// Client with the shipped defaults, as a run would build it.
@@ -2299,6 +2401,7 @@ mod tests {
             condition: None,
             timeout_ms: None,
             continue_on_error: false,
+            auth: None,
             status: None,
         }
     }
@@ -2746,6 +2849,7 @@ actions:
             condition: None,
             timeout_ms: None,
             continue_on_error: false,
+            auth: None,
             status: None,
         };
         let mut cache = HashMap::new();
@@ -2822,6 +2926,7 @@ actions:
             condition: None,
             timeout_ms: None,
             continue_on_error: false,
+            auth: None,
             status: None,
         };
         let mut cache = RuntimeCaches::default();
@@ -2849,6 +2954,7 @@ actions:
             condition: None,
             timeout_ms: None,
             continue_on_error: false,
+            auth: None,
             status: None,
         }
     }
@@ -3017,6 +3123,7 @@ actions:
             condition: None,
             timeout_ms: None,
             continue_on_error: false,
+            auth: None,
             status: None,
         };
         let mut cache = RuntimeCaches::default();
@@ -3070,6 +3177,7 @@ actions:
             }),
             timeout_ms: None,
             continue_on_error: false,
+            auth: None,
             status: None,
         };
         let mut cache = RuntimeCaches::default();
@@ -3123,6 +3231,7 @@ actions:
             }),
             timeout_ms: None,
             continue_on_error: false,
+            auth: None,
             status: None,
         };
         let mut cache = RuntimeCaches::default();
@@ -3167,6 +3276,7 @@ actions:
             condition: None,
             timeout_ms: None,
             continue_on_error: false,
+            auth: None,
             status: None,
         };
         let mut cache = RuntimeCaches::default();
@@ -3298,6 +3408,7 @@ actions:
             condition: None,
             timeout_ms: None,
             continue_on_error: false,
+            auth: None,
             status: None,
         };
 
@@ -3398,6 +3509,7 @@ actions:
             condition: None,
             timeout_ms: None,
             continue_on_error: false,
+            auth: None,
             status: None,
         };
 
@@ -3418,6 +3530,7 @@ actions:
             condition: None,
             timeout_ms: None,
             continue_on_error: false,
+            auth: None,
             status: None,
         };
 
@@ -3510,6 +3623,7 @@ actions:
             condition: None,
             timeout_ms: None,
             continue_on_error: false,
+            auth: None,
             status: None,
         };
 
@@ -3592,6 +3706,7 @@ actions:
             condition: None,
             timeout_ms: None,
             continue_on_error: false,
+            auth: None,
             status: None,
         };
 
@@ -3677,6 +3792,7 @@ actions:
             condition: None,
             timeout_ms: None,
             continue_on_error: false,
+            auth: None,
             status: None,
         };
         let mut cache = HashMap::new();
@@ -3703,6 +3819,7 @@ actions:
     fn timeout_probe_step(url: String, timeout_ms: Option<u64>) -> crate::parser::Step {
         crate::parser::Step {
             continue_on_error: false,
+            auth: None,
             step_type: "api".to_string(),
             id: None,
             name: "probe".to_string(),
@@ -4480,5 +4597,159 @@ actions:
             results[1].status, STATUS_PENDING,
             "'nobody wrote this' is a statement about the spec and survives the run"
         );
+    }
+
+    // --- credentials, speq-tms/speq-docs#61 --------------------------------
+
+    fn bearer_runtime(token: &str) -> HttpRuntime {
+        test_http_runtime().with_auth(Some(EffectiveAuth::new(
+            AuthSpec::Bearer { token: token.to_string() },
+            "environment 'ci'",
+        )))
+    }
+
+    async fn send_one(http: &HttpRuntime, step: &Step, base_url: &str) -> StepRunResult {
+        let root = make_tmp_dir("auth");
+        let runtime_paths = RuntimePaths {
+            schemas_root: root.join("schemas"),
+            modules_root: root.join("modules"),
+            fixtures_root: root.join("fixtures"),
+        };
+        let mut cache = RuntimeCaches::default();
+        execute_api_step(
+            http,
+            &BTreeMap::new(),
+            base_url,
+            &BTreeMap::new(),
+            step,
+            &runtime_paths,
+            &mut cache,
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_step_inherits_the_credentials_of_the_level_above_it() {
+        use httpmock::prelude::*;
+        let server = MockServer::start_async().await;
+        let guarded = server
+            .mock_async(|when, then| {
+                when.method(GET).path("/orders").header("authorization", "Bearer inherited");
+                then.status(200).body("{}");
+            })
+            .await;
+
+        let step = api_step("read orders", "GET", "/orders");
+        let result = send_one(&bearer_runtime("inherited"), &step, &server.base_url()).await;
+
+        assert_eq!(result.status, STATUS_PASSED, "{}", result.message);
+        guarded.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_step_overrides_what_it_inherited_and_none_refuses_it() {
+        use httpmock::prelude::*;
+        let server = MockServer::start_async().await;
+        let narrowed = server
+            .mock_async(|when, then| {
+                when.method(GET).path("/orders").header("authorization", "Bearer narrowed");
+                then.status(200).body("{}");
+            })
+            .await;
+        let bare = server
+            .mock_async(|when, then| {
+                when.method(GET).path("/login").matches(|req| {
+                    req.headers
+                        .as_ref()
+                        .map(|h| !h.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")))
+                        .unwrap_or(true)
+                });
+                then.status(200).body("{}");
+            })
+            .await;
+
+        let http = bearer_runtime("inherited");
+
+        let mut narrower = api_step("read orders", "GET", "/orders");
+        narrower.auth = Some(AuthSpec::Bearer { token: "narrowed".to_string() });
+        let result = send_one(&http, &narrower, &server.base_url()).await;
+        assert_eq!(result.status, STATUS_PASSED, "{}", result.message);
+
+        // The endpoint that issues credentials must not be sent any.
+        let mut opted_out = api_step("log in", "POST", "/login");
+        opted_out.method = "GET".to_string();
+        opted_out.auth = Some(AuthSpec::None);
+        let result = send_one(&http, &opted_out, &server.base_url()).await;
+        assert_eq!(result.status, STATUS_PASSED, "{}", result.message);
+
+        narrowed.assert_async().await;
+        bare.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_hand_written_authorization_header_wins_over_the_block() {
+        use httpmock::prelude::*;
+        let server = MockServer::start_async().await;
+        let by_hand = server
+            .mock_async(|when, then| {
+                when.method(GET).path("/orders").header("authorization", "Token by-hand");
+                then.status(200).body("{}");
+            })
+            .await;
+
+        // Specs written before `auth` existed assembled the header themselves.
+        // Adding an environment-wide block must not silently rewrite them.
+        let mut step = api_step("read orders", "GET", "/orders");
+        step.headers.insert("Authorization".to_string(), "Token by-hand".to_string());
+        let result = send_one(&bearer_runtime("inherited"), &step, &server.base_url()).await;
+
+        assert_eq!(result.status, STATUS_PASSED, "{}", result.message);
+        by_hand.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_token_endpoint_that_refuses_errors_the_step_before_it_is_sent() {
+        use httpmock::prelude::*;
+        let server = MockServer::start_async().await;
+        let token = server
+            .mock_async(|when, then| {
+                when.method(POST).path("/token");
+                then.status(401).body(r#"{"error":"invalid_client"}"#);
+            })
+            .await;
+        let api = server
+            .mock_async(|when, then| {
+                when.method(GET).path("/orders");
+                then.status(200).body("{}");
+            })
+            .await;
+
+        let http = test_http_runtime().with_auth(Some(EffectiveAuth::new(
+            AuthSpec::OAuth2(OAuth2Config {
+                token_url: format!("{}/token", server.base_url()),
+                client_id: "id".to_string(),
+                client_secret: "sec".to_string(),
+                scopes: Vec::new(),
+                client_auth: ClientAuth::Body,
+            }),
+            "environment 'ci'",
+        )));
+        let step = api_step("read orders", "GET", "/orders");
+        let result = send_one(&http, &step, &server.base_url()).await;
+
+        assert_eq!(
+            result.status, STATUS_ERROR,
+            "no answer was judged, so this is a fault of the run and not a finding about the service"
+        );
+        assert!(result.message.contains("auth_error:"), "{}", result.message);
+        assert!(
+            result.message.contains("environment 'ci'"),
+            "the message names the block to fix: {}",
+            result.message
+        );
+        assert!(result.request.is_none(), "the request was never assembled");
+        token.assert_async().await;
+        assert_eq!(api.hits_async().await, 0, "the guarded call must not go out unauthenticated");
     }
 }
